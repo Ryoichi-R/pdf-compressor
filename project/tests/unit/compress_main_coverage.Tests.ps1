@@ -16,13 +16,13 @@ Describe 'Invoke-PdfCompressorMain return-code orchestration' {
         Invoke-PdfCompressorMain -InputPath empty -StatusJson | Should -Be 0
     }
 
-    It 'maps input path guard failures to exit code 3' {
-        Invoke-PdfCompressorMain -InputPath (Join-Path $TestDrive 'missing.pdf') | Should -Be 3
+    It 'maps a missing PDF to an individual failure and exit code 1' {
+        Invoke-PdfCompressorMain -InputPath (Join-Path $TestDrive 'missing.pdf') | Should -Be 1
     }
 
-    It 'maps a generic main exception to exit code 1' {
+    It 'maps an input manifest loading failure to exit code 3' {
         Mock New-InputManifestFromPath { throw 'unexpected main failure' }
-        Invoke-PdfCompressorMain -InputPath anything | Should -Be 1
+        Invoke-PdfCompressorMain -InputPath anything | Should -Be 3
     }
 
     Context 'with one resolved manifest item' {

@@ -30,9 +30,6 @@ Describe 'output origin and relative path coverage' {
         (Get-OutputOriginId ([IO.FileInfo]::new('\\server\share\folder\a.pdf'))) | Should -Match '^unc-'
     }
 
-    It 'returns empty relative directory when the file is outside source root' {
-        Get-OutputRelativeDirectory ([IO.FileInfo]::new('C:\other\a.pdf')) 'C:\source' | Should -Be ''
-    }
 }
 
 Describe 'path guard boundary coverage' {

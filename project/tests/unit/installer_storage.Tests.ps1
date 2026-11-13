@@ -57,3 +57,62 @@ Describe 'installer capacity and retention contract' {
         Test-Path -LiteralPath $unmarked | Should -BeTrue
     }
 }
+
+Describe 'Installer file ownership and rollback' {
+    It 'refuses a destination created after planning and rolls back only its own writes' {
+        $root = Join-Path $TestDrive 'managed'
+        [void][IO.Directory]::CreateDirectory($root)
+        $new = Join-Path $TestDrive 'candidate.txt'
+        $old = Join-Path $TestDrive 'original.txt'
+        Set-Content -LiteralPath $new -Value 'new'
+        Set-Content -LiteralPath $old -Value 'original'
+        $newHash = (Get-FileHash -LiteralPath $new).Hash
+        $oldHash = (Get-FileHash -LiteralPath $old).Hash
+        $replaced = Join-Path $root 'old.txt'
+        $created = Join-Path $root 'new.txt'
+        $userFile = Join-Path $root 'user.txt'
+        [IO.File]::Copy($old,$replaced)
+        $changes = [Collections.Generic.List[object]]::new()
+        Invoke-InstallerFileChange -Path $replaced -Source $new -ExpectedHash $oldHash -NewHash $newHash -BackupPath $old -Changes $changes
+        Invoke-InstallerFileChange -Path $created -Source $new -NewHash $newHash -Changes $changes
+        Set-Content -LiteralPath $userFile -Value 'user-owned'
+        $userHash = (Get-FileHash -LiteralPath $userFile).Hash
+        { Invoke-InstallerFileChange -Path $userFile -Source $new -NewHash $newHash -Changes $changes } | Should -Throw
+        Undo-InstallerFileChanges -Changes $changes
+        (Get-FileHash -LiteralPath $replaced).Hash | Should -Be $oldHash
+        (Get-FileHash -LiteralPath $userFile).Hash | Should -Be $userHash
+        Test-Path -LiteralPath $created | Should -BeFalse
+    }
+
+    It 'keeps a third-party replacement intact and still restores another removed managed file' {
+        $source = Join-Path $TestDrive 'installer-fixture.txt'
+        Set-Content -LiteralPath $source -Value 'managed'
+        $hash = (Get-FileHash -LiteralPath $source).Hash
+        $oldPath = Join-Path $TestDrive 'obsolete.txt'
+        $newPath = Join-Path $TestDrive 'introduced.txt'
+        [IO.File]::Copy($source,$oldPath)
+        $changes = [Collections.Generic.List[object]]::new()
+        Invoke-InstallerFileChange -Path $oldPath -ExpectedHash $hash -BackupPath $source -Changes $changes
+        Invoke-InstallerFileChange -Path $newPath -Source $source -NewHash $hash -Changes $changes
+        Set-Content -LiteralPath $newPath -Value 'user'
+        { Undo-InstallerFileChanges -Changes $changes } | Should -Throw
+        (Get-Content -LiteralPath $newPath -Raw).Trim() | Should -Be 'user'
+        (Get-FileHash -LiteralPath $oldPath).Hash | Should -Be $hash
+    }
+
+    It 'classifies nested files and detects a case-insensitive duplicate' {
+        $root = Join-Path $TestDrive 'nested'
+        [void][IO.Directory]::CreateDirectory($root)
+        $entry = @{path='folder\report.txt';sha256=('a' * 64)}
+        $result = Get-InstallerManagedFiles -Root $root -Files @($entry) -MarkerName '.marker'
+        $result['folder\report.txt'].exists | Should -BeFalse
+        { Get-InstallerManagedFiles -Root $root -Files @($entry,@{path='FOLDER\REPORT.TXT';sha256=('a' * 64)}) -MarkerName '.marker' } | Should -Throw
+    }
+
+    It 'rejects invalid marker paths <Relative>' -ForEach @(
+        @{Relative='..\other.txt'}, @{Relative='C:\other.txt'}, @{Relative='.pdf-compressor-install.json'}
+    ) {
+        $entry = @{ path=$Relative; sha256=('a' * 64) }
+        { Get-InstallerManagedFiles -Root $TestDrive -Files @($entry) -MarkerName '.pdf-compressor-install.json' } | Should -Throw
+    }
+}

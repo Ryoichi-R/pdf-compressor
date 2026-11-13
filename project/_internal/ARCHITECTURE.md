@@ -163,17 +163,7 @@ CLIは`-CancelFile`をowned work root配下に限定し、item間・candidate開
 
 ### B. 明示 `-OutputRoot` 指定時
 
-ユーザが GUI / CLI で出力先を指定した場合は「指定フォルダ直下に置く」期待を優先し、由来 ID を付けず **入力ルートからの相対パスのみ** をミラーする:
-
-1. 入力ルートを、入力がフォルダなら入力フォルダ自身、入力がファイルなら親ディレクトリとして item 単位の出力コンテキストに確立する。
-2. 各 PDF について `FileInfo.DirectoryName` と入力ルートの差分を相対パスとして取り出す。差分なし（PDF が入力ルート直下）なら空文字。
-3. 相対パスの各セグメントを A.3 と同じサニタイズ規則で処理。
-4. 最終形 `<OutputRoot>\<sanitized-relative-dir>\<name>.compressed.pdf` を
-   `Assert-OutputPathLocal` に通す。
-
-例: 入力 `C:\src\foo`、出力 `D:\out`
-- `C:\src\foo\a.pdf` → `D:\out\a.compressed.pdf`
-- `C:\src\foo\sub\b.pdf` → `D:\out\sub\b.compressed.pdf`
+明示ルートでも既定出力と同じ由来識別子・ドライブルートからの階層を使い、最終パスは Assert-OutputPathLocal に通す。安全化でセグメントが変わった入力には、入力絶対パスの SHA-256 から決まる接尾辞が付く。実行内のマップは出力衝突の検出に使う。
 
 ## 終了コード規約
 
@@ -182,7 +172,7 @@ CLIは`-CancelFile`をowned work root配下に限定し、item間・candidate開
 | 0 | 全件成功（`[SKIP] no-effect` を含む。`[SKIP] exists` は含まない） | - |
 | 1 | 1 件以上 fail、または DPI 検証・JSON 不正等の内部エラー | ログ確認 |
 | 2 | 依存ツール未検出 | `install.bat` |
-| 3 | 入力パス不正（PDF 以外・存在しない） | パス確認 |
+| 3 | 入力契約不備（PDF 以外・非対応パスなど） | パス確認 |
 | 4 | 1 件以上が `[SKIP] exists`（出力既存・`--Force` なし）。`failN==0` 前提で発火、`okN` の有無は問わない | `-Force` 付加 |
 | 5 | path-guard 違反（境界外書込／UNC／長パス） | バグ／設定ミス（防御コード） |
 | 6 | safety SKIP、target未達など operator action required | per-fileの`stop_reason`を確認 |
@@ -327,3 +317,9 @@ pdf-compressor はプロジェクトルート配下だけを読み書きする�
 
 - 分離前の workspace 横断 TODO、一般公開 master plan、旧セルフレビュー計画は owner-local の履歴資料であり、この standalone repository には含めない。
 - 分離前に PR1〜PR5 として管理していた実施内容は、上表と現在の source / tests を正本とする。standalone repository の履歴は初回公開用 commit から始まるため、旧 workspace の commit 履歴は参照できない。
+
+### 2.0.0 の出力パス
+
+外部出力ルートにも「ドライブ識別子／入力の親階層／ファイル名.compressed.pdf」を使います。同じ入力の出力先は単独・一括のどちらでも共通です。ファイル名の安全化が必要な場合はパスから生成した接尾辞が付きます。自動処理では JSONL の出力パスを参照してください。既存の平坦な出力は元の場所に残ります。出力を共有する際は、フォルダー名が入力元の階層を含む点に留意してください。
+
+PDF/A・PDF/X の検出は宣言の有無を示します。規格適合性の状態は未検証です。外部 OCR の利用はソース実行で対応します。

@@ -50,7 +50,7 @@ Describe 'Tier 1 real PDF E2E' -Tag 'E2E','ExternalTool' {
         @($snapshot.pages | ForEach-Object { [int]$_.rotate }) | Should -Be @($provenance.expected.rotation)
         @($snapshot.pages[0].media_box) | Should -Be @($provenance.expected.preserve_structure.media_box)
         @($snapshot.pages[0].crop_box) | Should -Be @($provenance.expected.preserve_structure.crop_box)
-        $features = Get-PdfFeatures -PdfPath $fixturePath -QpdfExe $toolPaths.qpdf
+        $features = Get-PdfFeatures -PdfPath $fixturePath -QpdfExe $toolPaths.qpdf -PdfInfoExe $toolPaths.pdfinfo
         foreach ($property in $provenance.expected.features.PSObject.Properties) {
             $features.features[$property.Name].state | Should -Be ([string]$property.Value)
         }
@@ -80,7 +80,7 @@ Describe 'Tier 1 real PDF E2E' -Tag 'E2E','ExternalTool' {
             $records = @(Get-Content -LiteralPath $logPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_ | ConvertFrom-Json })
             $records.Count | Should -BeGreaterThan 0
             $records[0].PSObject.Properties.Name | Should -Contain 'verification_status'
-            $formalOutputs = @(Get-ChildItem -LiteralPath $outputRoot -Filter '*.compressed.pdf' -File -ErrorAction SilentlyContinue)
+            $formalOutputs = @(Get-ChildItem -LiteralPath $outputRoot -Recurse -Filter '*.compressed.pdf' -File -ErrorAction SilentlyContinue)
             foreach ($output in $formalOutputs) {
                 $check = @(& $toolPaths.qpdf '--check' '--' $output.FullName 2>&1)
                 $LASTEXITCODE | Should -BeIn @(0,3)
@@ -88,5 +88,50 @@ Describe 'Tier 1 real PDF E2E' -Tag 'E2E','ExternalTool' {
         } finally {
             if (Test-Path -LiteralPath $evidenceRoot) { Remove-Item -LiteralPath $evidenceRoot -Recurse -Force }
         }
+    }
+}
+
+Describe 'Reliability batch regressions' {
+    BeforeAll {
+        $project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+        $script:reliabilityCli = Join-Path $project '_internal\compress.ps1'
+        . (Join-Path $PSScriptRoot '..\support\New-SyntheticPdf.ps1')
+    }
+
+    It 'preserves the first invoice when the second input is forced in a separate run' {
+        $inputRoot = Join-Path $TestDrive 'in'
+        $output = Join-Path $TestDrive 'out'
+        foreach ($folder in @('a','b')) {
+            [void][IO.Directory]::CreateDirectory((Join-Path $inputRoot $folder))
+            New-SyntheticPdf -OutputPath (Join-Path $inputRoot "$folder\invoice.pdf") -PageCount 1 -TargetBytes 50000 | Out-Null
+        }
+        $pwsh = (Get-Process -Id $PID).Path
+        & $pwsh -NoProfile -File $script:reliabilityCli -InputPath $inputRoot -OutputRoot $output -StrategyOverride qpdf-lossless -StatusJson | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $outputs = @(Get-ChildItem -LiteralPath $output -Recurse -Filter 'invoice.compressed.pdf' -File)
+        $outputs.Count | Should -Be 2
+        $firstOutput = $outputs | Where-Object { $_.Directory.Name -eq 'a' }
+        $firstHash = (Get-FileHash -LiteralPath $firstOutput.FullName).Hash
+        $second = & $pwsh -NoProfile -File $script:reliabilityCli -InputPath (Join-Path $inputRoot 'b\invoice.pdf') -OutputRoot $output -StrategyOverride qpdf-lossless -Force -StatusJson
+        $LASTEXITCODE | Should -Be 0
+        ($second -join [Environment]::NewLine) | Should -Match '"status":"ok"'
+        (Get-FileHash -LiteralPath $firstOutput.FullName).Hash | Should -Be $firstHash
+    }
+
+    It 'emits one analysis for every item around a broken PDF' {
+        $inputRoot = Join-Path $TestDrive 'diagnosis'
+        [void][IO.Directory]::CreateDirectory($inputRoot)
+        foreach ($name in @('a.pdf','c.pdf')) {
+            New-SyntheticPdf -OutputPath (Join-Path $inputRoot $name) -PageCount 1 -TargetBytes 50000 | Out-Null
+        }
+        Set-Content -LiteralPath (Join-Path $inputRoot 'b.pdf') -Value 'broken'
+        $pwsh = (Get-Process -Id $PID).Path
+        $lines = & $pwsh -NoProfile -File $script:reliabilityCli -InputPath $inputRoot -OutputRoot (Join-Path $TestDrive 'diagnosis-out') -StrategyOverride qpdf-lossless -PreflightOnly -StatusJson
+        $LASTEXITCODE | Should -Be 1
+        $events = @($lines | Where-Object { $_ -like '##STATUS## *' } | ForEach-Object { $_.Substring(11) | ConvertFrom-Json })
+        $analyses = @($events | Where-Object event -eq 'analysis')
+        $analyses.Count | Should -Be 3
+        @($analyses | Where-Object status -eq 'fail').Count | Should -Be 1
+        ($events | Where-Object event -eq 'summary').failed | Should -Be 1
     }
 }

@@ -109,10 +109,9 @@ Describe 'compress_result policy (no-effect handling, structural check)' {
         }
         Mock Get-PdfStructureSnapshot { [pscustomobject]@{ status='verified'; page_count=1; pages=@() } }
         Mock Get-PdfFeatures {
-            [pscustomobject]@{ features = [pscustomobject]@{
-                digital_signature = [pscustomobject]@{ state = 'absent' }
-                encrypted = [pscustomobject]@{ state = 'absent' }
-            } }
+            $features = @{}
+            foreach ($name in (Get-SafetyPolicyDefinition).features.PSObject.Properties.Name) { $features[$name] = @{state='absent'} }
+            [pscustomobject]@{ features = $features }
         }
         Mock Validate-CompressedPdf { [pscustomobject]@{ accepted=$false; status='rejected'; reasons=@('qpdf-output-error') } }
 

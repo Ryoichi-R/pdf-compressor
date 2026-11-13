@@ -156,12 +156,12 @@ installed版の`compress.bat`とsource版の`scripts\launchers\compress-dev.bat`
 
 ## 出力先
 
-既定では `<toolroot>\output\<safe-relative-path>\<name>.compressed.pdf` 配下に保存される。
+既定では `<toolroot>\output\<origin-id>\\<safe-parent-path>\<name>.compressed.pdf` 配下に保存される。
 入力 PDF の場所にかかわらず、既定出力は実行中のツールディレクトリ配下に限定される
 （workspace policy に基づく path-guard 強制）。
 
 GUI または CLI `-OutputRoot <path>` で出力ルートを変更した場合は、その配下に
-`<safe-relative-path>\<name>.compressed.pdf` で保存される（入力ルートからの相対構造を維持）。
+`<origin-id>\\<safe-parent-path>\<name>.compressed.pdf` で保存される（ドライブルートからの入力階層を維持）。
 `-OutputRoot` はローカルドライブ（`C:\`, `D:\` 等の単一ドライブレター）配下のみ許可。
 UNC (`\\server\share\...`)・`\\?\` / `\\.\` 長パス・相対パス・未存在ドライブは拒否（exit 5）。
 
@@ -280,3 +280,9 @@ qpdf／Poppler／Ghostscriptの固定source archive、build recipeをhash bindin
 ## 設計詳細
 
 `_internal/ARCHITECTURE.md` を参照。
+
+### 2.0.0 の出力パス
+
+外部出力ルートにも「ドライブ識別子／入力の親階層／ファイル名.compressed.pdf」を使います。同じ入力の出力先は単独・一括のどちらでも共通です。ファイル名の安全化が必要な場合はパスから生成した接尾辞が付きます。自動処理では JSONL の出力パスを参照してください。既存の平坦な出力は元の場所に残ります。出力を共有する際は、フォルダー名が入力元の階層を含む点に留意してください。
+
+PDF/A・PDF/X の検出は宣言の有無を示します。規格適合性の状態は未検証です。外部 OCR の利用はソース実行で対応します。

@@ -47,7 +47,7 @@ Describe 'Resolve-OutputPath sanitization collision (P1-1)' -Tag 'WindowsOnly' {
         $outA | Should -Not -Be $outB
         # Same registered key only once, both leaves stored.
         $script:SeenMap.Keys.Count | Should -Be 2
-        # The collided file (second one) gets a ~hash12 suffix on the stem.
+        # The transformed stem has a stable suffix even when resolved first.
         $leafA = Split-Path -Leaf $outA
         $leafB = Split-Path -Leaf $outB
         ($leafA + $leafB) | Should -Match 'foo~[0-9a-f]{12}\.compressed\.pdf'
@@ -98,14 +98,96 @@ Describe 'Resolve-OutputPath mirroring under explicit OutputRoot (P1-1 regressio
         $pdf = [System.IO.FileInfo]::new('C:\src\dir\sub\nested\paper.pdf')
         $out = Resolve-TestOutputPath -Pdf $pdf -SourceRoot 'C:\src\dir' -OutputRoot $script:OutRoot -UseOutsideOutputRoot $true -SeenMap ([ref]$script:SeenMap)
 
-        $out | Should -Match ([regex]::Escape((Join-Path $script:OutRoot 'sub\nested\paper.compressed.pdf')))
+        $origin = Get-OutputOriginId $pdf
+        $out | Should -Match ([regex]::Escape((Join-Path $script:OutRoot ($origin + '\src\dir\sub\nested\paper.compressed.pdf'))))
     }
 
-    It 'lands a single-file input directly under -OutputRoot when SourceRoot equals parent' {
+    It 'uses the absolute input hierarchy for a single file' {
         $pdf = [System.IO.FileInfo]::new('C:\src\dir\onlyfile.pdf')
         $out = Resolve-TestOutputPath -Pdf $pdf -SourceRoot 'C:\src\dir' -OutputRoot $script:OutRoot -UseOutsideOutputRoot $true -SeenMap ([ref]$script:SeenMap)
 
-        # SourceRoot==parent so relDir is empty -> output goes directly under root.
-        $out | Should -Be (Join-Path $script:OutRoot 'onlyfile.compressed.pdf')
+        $origin = Get-OutputOriginId $pdf
+        $out | Should -Be (Join-Path $script:OutRoot ($origin + '\src\dir\onlyfile.compressed.pdf'))
+    }
+}
+
+# F01: 出力先は処理順・入力ルート・同一run内の遭遇順に依存しない。
+Describe 'Resolve-OutputPath order-independent sanitization (F01)' -Tag 'WindowsOnly' {
+    BeforeAll {
+        function Resolve-IsolatedRun {
+            param([string[]]$Paths,[string]$SourceRoot)
+            $seen = @{}
+            $result = @{}
+            foreach ($path in $Paths) {
+                $result[$path] = Resolve-TestOutputPath -Pdf ([IO.FileInfo]::new($path)) -SourceRoot $SourceRoot -OutputRoot $script:OutRoot -UseOutsideOutputRoot $true -SeenMap ([ref]$seen)
+            }
+            return $result
+        }
+    }
+
+    It 'keeps <Plain> and its sanitized twin <Transformed> distinct in either order and in separate runs' -ForEach @(
+        @{ Transformed = 'C:\src\dir\report..pdf'; Plain = 'C:\src\dir\report.pdf'; PlainLeaf = 'report.compressed.pdf' }
+        @{ Transformed = 'C:\src\dir\con.pdf';     Plain = 'C:\src\dir\con_.pdf';   PlainLeaf = 'con_.compressed.pdf' }
+    ) {
+        $forward = Resolve-IsolatedRun -Paths @($Transformed, $Plain) -SourceRoot 'C:\src\dir'
+        $reverse = Resolve-IsolatedRun -Paths @($Plain, $Transformed) -SourceRoot 'C:\src\dir'
+        $transformedOnly = Resolve-IsolatedRun -Paths @($Transformed) -SourceRoot 'C:\src'
+        $plainOnly = Resolve-IsolatedRun -Paths @($Plain) -SourceRoot 'C:\'
+
+        $forward[$Transformed] | Should -Not -Be $forward[$Plain]
+        $reverse[$Transformed] | Should -Be $forward[$Transformed]
+        $reverse[$Plain] | Should -Be $forward[$Plain]
+        $transformedOnly[$Transformed] | Should -Be $forward[$Transformed]
+        $plainOnly[$Plain] | Should -Be $forward[$Plain]
+        Split-Path -Leaf $forward[$Plain] | Should -Be $PlainLeaf
+        Split-Path -Leaf $forward[$Transformed] | Should -Match '~[0-9a-f]{12}\.compressed\.pdf$'
+    }
+
+    It 'reserves the generated suffix so an existing stem cannot alias a transformed name' {
+        $transformed = 'C:\src\dir\report..pdf'
+        $suffixed = (Resolve-IsolatedRun -Paths @($transformed) -SourceRoot 'C:\src\dir')[$transformed]
+        $stem = (Split-Path -Leaf $suffixed) -replace '\.compressed\.pdf$', ''
+        $lookalike = "C:\src\dir\$stem.pdf"
+
+        $lookalikeOut = (Resolve-IsolatedRun -Paths @($lookalike) -SourceRoot 'C:\src\dir')[$lookalike]
+        $lookalikeOut | Should -Not -Be $suffixed
+        Split-Path -Leaf $lookalikeOut | Should -Match "^$([regex]::Escape($stem))~[0-9a-f]{12}\.compressed\.pdf$"
+    }
+
+    It 'rejects two different inputs that resolve to the same target in one run' {
+        $seen = @{ }
+        $pdf = [IO.FileInfo]::new('C:\src\dir\same.pdf')
+        $target = Resolve-TestOutputPath -Pdf $pdf -SourceRoot 'C:\src\dir' -OutputRoot $script:OutRoot -UseOutsideOutputRoot $true -SeenMap ([ref]$seen)
+        $key = @($seen.Keys)[0]
+        $seen[$key] = 'c:\another\input.pdf'
+
+        { Resolve-TestOutputPath -Pdf $pdf -SourceRoot 'C:\src\dir' -OutputRoot $script:OutRoot -UseOutsideOutputRoot $true -SeenMap ([ref]$seen) } |
+            Should -Throw -ExceptionType ([PathGuardException]) -ExpectedMessage '*different inputs resolve*'
+        $target | Should -Not -BeNullOrEmpty
+    }
+}
+
+Describe 'Resolve-OutputPath transaction path length (F01)' -Tag 'WindowsOnly' {
+    It 'fails during resolution, before any output or temporary file exists, when the target is too long' {
+        $seen = @{}
+        $deep = 'C:\src\' + ((1..12 | ForEach-Object { 'segment-' + ('x' * 12) }) -join '\') + '\long.pdf'
+        $outputRoot = Join-Path $TestDrive 'out'
+        { Resolve-TestOutputPath -Pdf ([IO.FileInfo]::new($deep)) -SourceRoot 'C:\src' -OutputRoot $outputRoot -UseOutsideOutputRoot $true -SeenMap ([ref]$seen) } |
+            Should -Throw -ExceptionType ([PathGuardException]) -ExpectedMessage '*too long*'
+        Test-Path -LiteralPath $outputRoot | Should -BeFalse
+        $seen.Count | Should -Be 0
+    }
+
+    It 'rejects a leaf whose transaction journal name would exceed the file-name limit' {
+        $seen = @{}
+        $pdf = [IO.FileInfo]::new('C:\s\' + ('n' * 200) + '.pdf')
+        { Resolve-TestOutputPath -Pdf $pdf -SourceRoot 'C:\s' -OutputRoot 'C:\o' -UseOutsideOutputRoot $true -SeenMap ([ref]$seen) } |
+            Should -Throw -ExceptionType ([PathGuardException]) -ExpectedMessage '*too long*'
+    }
+
+    It 'accepts an ordinary nested path' {
+        $seen = @{}
+        $out = Resolve-TestOutputPath -Pdf ([IO.FileInfo]::new('C:\src\a\b\c.pdf')) -SourceRoot 'C:\src' -OutputRoot $script:OutRoot -UseOutsideOutputRoot $true -SeenMap ([ref]$seen)
+        $out.Length | Should -BeLessThan 260
     }
 }

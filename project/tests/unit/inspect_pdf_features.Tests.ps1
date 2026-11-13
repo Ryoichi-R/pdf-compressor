@@ -110,3 +110,21 @@ Describe 'qpdf JSON process wrapper without an installed qpdf' {
         $result.text | Should -BeNullOrEmpty
     }
 }
+
+Describe 'bounded Poppler metadata reader' -Tag 'ExternalTool' {
+    It 'reports missing, valid and over-limit metadata without guessing' {
+        . (Join-Path $PSScriptRoot '..\..\_internal\tool-resolver.ps1')
+        . (Join-Path $PSScriptRoot '..\..\_internal\inspect_pdf_features.ps1')
+        . (Join-Path $PSScriptRoot '..\support\New-SyntheticPdf.ps1')
+        $pdf = Join-Path $TestDrive 'metadata.pdf'
+        New-SyntheticPdf -OutputPath $pdf -XmpMetadata '<doc xmlns:p="http://www.aiim.org/pdfa/ns/id/" p:part="2"/>' | Out-Null
+        (Get-PdfXmpMetadata -PdfInfoExe (Join-Path $TestDrive 'missing.exe') -PdfPath $pdf).state | Should -Be 'unavailable'
+        $exe = Find-ToolExecutable -Name pdfinfo
+        if (!$exe) { Set-ItResult -Skipped -Because 'pdfinfo is not available'; return }
+        $metadata = Get-PdfXmpMetadata -PdfInfoExe $exe -PdfPath $pdf
+        $metadata.declarations.pdfa | Should -BeTrue
+        (Get-PdfXmpMetadata -PdfInfoExe $exe -PdfPath $pdf -MaxBytes 8).reason | Should -Be 'xmp-limit-exceeded'
+        New-SyntheticPdf -OutputPath $pdf -XmpMetadata '<bad' | Out-Null
+        (Get-PdfXmpMetadata -PdfInfoExe $exe -PdfPath $pdf).state | Should -Be 'indeterminate'
+    }
+}

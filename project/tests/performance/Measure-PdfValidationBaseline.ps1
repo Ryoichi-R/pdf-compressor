@@ -55,9 +55,9 @@ function Invoke-MeasuredValidationPass {
     $metrics = Get-PdfMetrics -PdfPath $InputPdf -PdfInfoExe $tools.pdfinfo -PdfImagesExe $tools.pdfimages
     if ($metrics.error) { throw "Preflight metrics failed: $($metrics.error)" }
     $beforeStructure = Get-PdfStructureSnapshot -PdfPath $InputPdf -PdfInfoExe $tools.pdfinfo -QpdfExe $tools.qpdf -PageCount ([int]$metrics.pageCount)
-    $beforeFeatures = Get-PdfFeatures -PdfPath $InputPdf -QpdfExe $tools.qpdf
+    $beforeFeatures = Get-PdfFeatures -PdfPath $InputPdf -QpdfExe $tools.qpdf -PdfInfoExe $tools.pdfinfo
     $afterStructure = Get-PdfStructureSnapshot -PdfPath $CandidatePdf -PdfInfoExe $tools.pdfinfo -QpdfExe $tools.qpdf -PageCount ([int]$metrics.pageCount)
-    $afterFeatures = Get-PdfFeatures -PdfPath $CandidatePdf -QpdfExe $tools.qpdf
+    $afterFeatures = Get-PdfFeatures -PdfPath $CandidatePdf -QpdfExe $tools.qpdf -PdfInfoExe $tools.pdfinfo
     $validation = Validate-CompressedPdf -InputPdf $InputPdf -CandidatePdf $CandidatePdf -QpdfExe $tools.qpdf -PdfInfoExe $tools.pdfinfo -BeforeStructure $beforeStructure -AfterStructure $afterStructure -BeforeFeatures $beforeFeatures -AfterFeatures $afterFeatures -SafetyMode Safe
     $watch.Stop()
     if (-not $validation.accepted) { throw "Validation benchmark was not accepted: $($validation.status)" }

@@ -42,10 +42,6 @@ function Get-InstallPathHash([string]$Path) {
     } finally { $sha.Dispose() }
 }
 
-function Get-ManagedPathKey([string]$Path) {
-    return $Path.Replace('\', '/').ToLowerInvariant()
-}
-
 function Assert-LocalPlainDirectory([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path)
     if (-not (Test-Path -LiteralPath $full -PathType Container)) { throw "Folder does not exist: $full" }
@@ -96,7 +92,7 @@ $staging = Join-Path ([System.IO.Path]::GetTempPath()) ("pdf-compressor-install-
 $backup = $null
 $oldMarker = $null
 $newFiles = @()
-$missingOldPathSet = @{}
+$changes = [System.Collections.Generic.List[object]]::new()
 try {
     $ownsGate = $gate.WaitOne(0)
     if (-not $ownsGate) { Write-InstallerError 'Another update or application launch is active.'; exit $ExitBusy }
@@ -123,38 +119,40 @@ try {
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     $newFiles = @($manifest.payloads.$Runtime.files)
 
-    $isUpdate = Test-Path -LiteralPath $installRoot -PathType Container
-    $currentBytes = [long]0
-    if ($isUpdate) {
-        $preflightMarkerPath = Join-Path $installRoot $MarkerName
-        if (-not (Test-Path -LiteralPath $preflightMarkerPath -PathType Leaf)) {
-            Write-InstallerError "Refusing to update an unowned folder: $installRoot"
-            exit $ExitInvalid
+    $isUpdate = Test-Path -LiteralPath $installRoot
+    $markerPath = Join-Path $installRoot $MarkerName
+    $markerHash = $null
+    $oldFiles = @{}
+    $currentBytes = 0L
+    try {
+        if ($isUpdate) {
+            if (!(Get-InstallerFileState -Path $markerPath)) { throw "Refusing to update an unowned folder: $installRoot" }
+            $markerBytes = [IO.File]::ReadAllBytes($markerPath)
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $markerHash = [BitConverter]::ToString($sha.ComputeHash($markerBytes)).Replace('-', '') }
+            finally { $sha.Dispose() }
+            $oldMarker = [Text.Encoding]::UTF8.GetString($markerBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            if ($oldMarker.productId -ne $ProductId -or $oldMarker.schemaVersion -ne 1) { throw 'Invalid install marker.' }
+            if ($oldMarker.PSObject.Properties['runtime'] -and $oldMarker.runtime -ne $Runtime -and -not $AllowRuntimeSwitch) {
+                Write-InstallerError ("Installed runtime is {0}; requested runtime is {1}. Re-run with explicit runtime-switch approval." -f $oldMarker.runtime, $Runtime)
+                exit $ExitRuntimeSwitchRequired
+            }
+            $oldFiles = Get-InstallerManagedFiles -Root $installRoot -Files @($oldMarker.managedFiles) -MarkerName $MarkerName
         }
-        $preflightMarker = Get-Content -LiteralPath $preflightMarkerPath -Raw | ConvertFrom-Json
-        if ($preflightMarker.productId -ne $ProductId) { throw 'Install marker product id mismatch.' }
-        if ($preflightMarker.PSObject.Properties['runtime'] -and
-            $preflightMarker.runtime -ne $Runtime -and -not $AllowRuntimeSwitch) {
-            Write-InstallerError ("Installed runtime is {0}; requested runtime is {1}. Re-run with explicit runtime-switch approval." -f $preflightMarker.runtime, $Runtime)
-            exit $ExitRuntimeSwitchRequired
-        }
-        foreach ($file in @($preflightMarker.managedFiles)) {
-            $managedPath = Join-Path $installRoot $file.path
-            $managedStream = $null
-            try {
-                # Capacity accounting is advisory for existing bytes. A missing
-                # managed file is damaged state to repair, not a fatal preflight
-                # error. Open once so a Test-Path/Get-Item race is impossible.
-                $managedStream = [IO.File]::Open($managedPath, 'Open', 'Read', 'ReadWrite')
-                $currentBytes += [long]$managedStream.Length
-            } catch [IO.FileNotFoundException] {
-                continue
-            } catch [IO.DirectoryNotFoundException] {
-                continue
-            } finally {
-                if ($managedStream) { $managedStream.Dispose() }
+        $newManaged = Get-InstallerManagedFiles -Root $installRoot -Files $newFiles -MarkerName $MarkerName
+        foreach ($entry in $newManaged.Values) {
+            if ($entry.exists -and (!$oldFiles.ContainsKey($entry.path) -or !$oldFiles[$entry.path].exists)) {
+                throw "Unmanaged file conflicts with payload: $($entry.path)"
             }
         }
+        foreach ($entry in $oldFiles.Values) {
+            if (!$entry.exists) { continue }
+            Assert-InstallerFileHash -Path $entry.full -ExpectedHash $entry.sha256
+            $currentBytes += [IO.FileInfo]::new($entry.full).Length
+        }
+    } catch {
+        Write-InstallerError $_.Exception.Message
+        exit $ExitInvalid
     }
     $newBytes = [long](($newFiles | Measure-Object -Property length -Sum).Sum)
     $existingBackupBytes = Get-DirectoryFileBytes -Path $backupRoot
@@ -166,83 +164,40 @@ try {
         exit $ExitCapacity
     }
 
-    if (Test-Path -LiteralPath $installRoot) {
-        $markerPath = Join-Path $installRoot $MarkerName
-        if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
-            Write-InstallerError "Refusing to update an unowned folder: $installRoot"
-            exit $ExitInvalid
-        }
-        $oldMarker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
-        if ($oldMarker.productId -ne $ProductId) { throw 'Install marker product id mismatch.' }
-        if ($oldMarker.PSObject.Properties['runtime'] -and
-            $oldMarker.runtime -ne $Runtime -and -not $AllowRuntimeSwitch) {
-            Write-InstallerError ("Installed runtime is {0}; requested runtime is {1}. Re-run with explicit runtime-switch approval." -f $oldMarker.runtime, $Runtime)
-            exit $ExitRuntimeSwitchRequired
-        }
+    if ($isUpdate) {
+        Assert-InstallerFileHash -Path $markerPath -ExpectedHash $markerHash
         $backup = Join-Path $backupRoot ('previous-' + (Get-Date -Format 'yyyyMMddTHHmmssfff'))
-        [IO.Directory]::CreateDirectory($backup) | Out-Null
-        foreach ($file in @($oldMarker.managedFiles)) {
-            $source = Join-Path $installRoot $file.path
-            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-                $missingOldPathSet[(Get-ManagedPathKey $file.path)] = $true
-                continue
-            }
-            $sourceStream = $null
-            $destStream = $null
-            $sha256 = $null
-            try {
-                # Open once, then hash and copy through the same handle. This
-                # avoids a Test-Path/Get-FileHash race if a damaged install is
-                # concurrently cleaned up by another local process.
-                $sourceStream = [IO.File]::Open($source, 'Open', 'Read', 'Read')
-                $sha256 = [Security.Cryptography.SHA256]::Create()
-                $actualHash = ([BitConverter]::ToString($sha256.ComputeHash($sourceStream)) -replace '-', '')
-                if ($actualHash -ne $file.sha256) {
-                    throw "Managed file was modified locally: $($file.path)"
-                }
-                $dest = Join-Path $backup $file.path
-                [IO.Directory]::CreateDirectory((Split-Path $dest)) | Out-Null
-                $sourceStream.Position = 0
-                $destStream = [IO.File]::Open($dest, 'CreateNew', 'Write', 'None')
-                $sourceStream.CopyTo($destStream)
-            } catch [IO.FileNotFoundException] {
-                $missingOldPathSet[(Get-ManagedPathKey $file.path)] = $true
-            } catch [IO.DirectoryNotFoundException] {
-                $missingOldPathSet[(Get-ManagedPathKey $file.path)] = $true
-            } finally {
-                if ($destStream) { $destStream.Dispose() }
-                if ($sha256) { $sha256.Dispose() }
-                if ($sourceStream) { $sourceStream.Dispose() }
-            }
+        [void][IO.Directory]::CreateDirectory($backup)
+        foreach ($entry in $oldFiles.Values) {
+            if (!$entry.exists) { continue }
+            Assert-InstallerFileHash -Path $entry.full -ExpectedHash $entry.sha256
+            $destination = Join-Path $backup $entry.path
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+            [IO.File]::Copy($entry.full, $destination, $false)
+            Assert-InstallerFileHash -Path $destination -ExpectedHash $entry.sha256
         }
-        Copy-Item -LiteralPath $markerPath -Destination (Join-Path $backup $MarkerName)
+        [IO.File]::WriteAllBytes((Join-Path $backup $MarkerName), $markerBytes)
+        Assert-InstallerFileHash -Path $markerPath -ExpectedHash $markerHash
     } else {
-        [IO.Directory]::CreateDirectory($installRoot) | Out-Null
+        if (Test-Path -LiteralPath $installRoot) { throw 'The install folder appeared during setup.' }
+        [void][IO.Directory]::CreateDirectory($installRoot)
     }
-
-    $probePath = Join-Path $installRoot ('.write-probe-' + [Guid]::NewGuid().ToString('N'))
-    [IO.File]::WriteAllText($probePath, 'ok')
-    Remove-Item -LiteralPath $probePath -Force
 
     $copiedCount = 0
     foreach ($file in $newFiles) {
-        $source = Join-Path $staging $file.path
-        $dest = Join-Path $installRoot $file.path
-        [IO.Directory]::CreateDirectory((Split-Path $dest)) | Out-Null
-        Copy-Item -LiteralPath $source -Destination $dest -Force
+        $entry = $newManaged[([string]$file.path).Replace('/', '\')]
+        $prior = $oldFiles[$entry.path]
+        $expected = if ($prior -and $prior.exists) { $prior.sha256 } else { $null }
+        $backupFile = if ($expected) { Join-Path $backup $entry.path } else { $null }
+        Invoke-InstallerFileChange -Path $entry.full -Source (Join-Path $staging $entry.path) -ExpectedHash $expected -NewHash $entry.sha256 -BackupPath $backupFile -Changes $changes
         $copiedCount++
         if ($TestFailAfterFiles -gt 0 -and $copiedCount -ge $TestFailAfterFiles) {
             throw "Test-only injected failure after $copiedCount managed files."
         }
     }
-    $newPathSet = @{}
-    foreach ($file in $newFiles) { $newPathSet[(Get-ManagedPathKey $file.path)] = $true }
-    if ($oldMarker) {
-        foreach ($old in @($oldMarker.managedFiles)) {
-            if (-not $newPathSet.ContainsKey((Get-ManagedPathKey $old.path))) {
-                $obsolete = Join-Path $installRoot $old.path
-                if (Test-Path -LiteralPath $obsolete -PathType Leaf) { Remove-Item -LiteralPath $obsolete -Force }
-            }
+    foreach ($entry in $oldFiles.Values) {
+        if ($entry.exists -and !$newManaged.ContainsKey($entry.path)) {
+            Invoke-InstallerFileChange -Path $entry.full -ExpectedHash $entry.sha256 -BackupPath (Join-Path $backup $entry.path) -Changes $changes
         }
     }
     $marker = [ordered]@{
@@ -254,7 +209,10 @@ try {
         buildId = if ($manifest.schemaVersion -eq 3) { $manifest.payloads.$Runtime.build.buildId } elseif ($manifest.schemaVersion -eq 2) { $manifest.buildId } else { $null }
         managedFiles = $newFiles
     }
-    $marker | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $installRoot $MarkerName) -Encoding UTF8
+    $stagedMarker = Join-Path $staging $MarkerName
+    $marker | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $stagedMarker -Encoding UTF8
+    $backupMarkerPath = if ($backup) { Join-Path $backup $MarkerName } else { $null }
+    Invoke-InstallerFileChange -Path $markerPath -Source $stagedMarker -ExpectedHash $markerHash -NewHash (Get-FileHash -LiteralPath $stagedMarker).Hash -BackupPath $backupMarkerPath -Changes $changes
     foreach ($file in $newFiles) {
         $dest = Join-Path $installRoot $file.path
         if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $file.sha256) {
@@ -278,31 +236,10 @@ try {
     exit 0
 } catch {
     Write-InstallerError "Installation failed: $($_.Exception.Message)"
-    if ($backup -and (Test-Path -LiteralPath (Join-Path $backup $MarkerName))) {
-        try {
-            $backupMarker = Get-Content -LiteralPath (Join-Path $backup $MarkerName) -Raw | ConvertFrom-Json
-            $oldPathSet = @{}
-            foreach ($file in @($backupMarker.managedFiles)) { $oldPathSet[(Get-ManagedPathKey $file.path)] = $true }
-            foreach ($file in @($newFiles)) {
-                $pathKey = Get-ManagedPathKey $file.path
-                if (-not $oldPathSet.ContainsKey($pathKey) -or $missingOldPathSet.ContainsKey($pathKey)) {
-                    $introduced = Join-Path $installRoot $file.path
-                    if (Test-Path -LiteralPath $introduced -PathType Leaf) {
-                        Remove-Item -LiteralPath $introduced -Force
-                    }
-                }
-            }
-            foreach ($file in @($backupMarker.managedFiles)) {
-                $source = Join-Path $backup $file.path
-                if (Test-Path -LiteralPath $source -PathType Leaf) {
-                    $dest = Join-Path $installRoot $file.path
-                    [IO.Directory]::CreateDirectory((Split-Path $dest)) | Out-Null
-                    Copy-Item -LiteralPath $source -Destination $dest -Force
-                }
-            }
-            Copy-Item -LiteralPath (Join-Path $backup $MarkerName) -Destination (Join-Path $installRoot $MarkerName) -Force
-        } catch {
-            Write-InstallerError "Rollback also failed. Backup retained at: $backup"
+    if ($changes.Count) {
+        try { Undo-InstallerFileChanges -Changes $changes }
+        catch {
+            Write-InstallerError "Rollback also failed: $($_.Exception.Message). Backup retained at: $backup"
             exit $ExitRollbackFailed
         }
     }

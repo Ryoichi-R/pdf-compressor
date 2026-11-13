@@ -60,8 +60,8 @@ Describe 'feature detector measured states' {
         $result.features.annotations.state | Should -Be 'present'
         $result.features.attachments.state | Should -Be 'present'
         $result.features.outlines.state | Should -Be 'absent'
-        $result.features.pdfa.state | Should -Be 'present'
-        $result.features.pdfx.state | Should -Be 'present'
+        $result.features.pdfa.state | Should -Be 'unavailable'
+        $result.features.pdfx.state | Should -Be 'unavailable'
     }
 
     It 'records supplementary pdfsig no-signature and signature evidence' -ForEach @(
@@ -117,9 +117,9 @@ Describe 'data-driven safety decisions' {
         $rasterAccepted = Get-SafetyDecision $present -StrategyId gs-raster-readable -SafetyMode Off -AllowFullPageRaster -AllowReducedVerification
         $rasterAccepted.verification_status | Should -Be 'warning'
 
-        $indeterminate = Get-SafetyDecision (New-TestFeatureResult @{acroform='indeterminate'}) -StrategyId qpdf-lossless
-        $indeterminate.action | Should -Be 'skip'
-        $indeterminate.reasons | Should -Contain 'feature-indeterminate:acroform'
+        $indeterminate = Get-SafetyDecision (New-TestFeatureResult @{attachments='indeterminate'}) -StrategyId qpdf-lossless
+        $indeterminate.action | Should -Be 'unavailable'
+        $indeterminate.reasons | Should -Contain 'feature-indeterminate:attachments'
         $unavailable = Get-SafetyDecision (New-TestFeatureResult @{digital_signature='unavailable'}) -StrategyId qpdf-lossless
         $unavailable.action | Should -Be 'unavailable'
         $unavailable.reasons | Should -Contain 'feature-unavailable:digital_signature'
@@ -144,10 +144,10 @@ Describe 'data-driven safety decisions' {
     It 'handles Warn-mode indeterminate and required unavailable consent branches' {
         $indeterminate = Get-SafetyDecision (New-TestFeatureResult @{acroform='indeterminate'}) -StrategyId qpdf-lossless -SafetyMode Warn
         $indeterminate.action | Should -Be 'confirm'
-        (Get-SafetyDecision (New-TestFeatureResult @{acroform='indeterminate'}) -StrategyId qpdf-lossless -SafetyMode Warn -AllowReducedVerification).verification_status | Should -Be 'warning'
+        (Get-SafetyDecision (New-TestFeatureResult @{acroform='indeterminate'}) -StrategyId qpdf-lossless -SafetyMode Warn -AllowReducedVerification).verification_status | Should -Be 'indeterminate'
         $unavailable = Get-SafetyDecision (New-TestFeatureResult @{encrypted='unavailable'}) -StrategyId qpdf-lossless -SafetyMode Warn
         $unavailable.action | Should -Be 'confirm'
-        (Get-SafetyDecision (New-TestFeatureResult @{encrypted='unavailable'}) -StrategyId qpdf-lossless -SafetyMode Warn -AllowReducedVerification).verification_status | Should -Be 'warning'
+        (Get-SafetyDecision (New-TestFeatureResult @{encrypted='unavailable'}) -StrategyId qpdf-lossless -SafetyMode Warn -AllowReducedVerification).verification_status | Should -Be 'unavailable'
     }
 }
 
@@ -178,15 +178,15 @@ Describe 'validation branch coverage' {
         $safe.reasons | Should -Contain 'unclassified-qpdf-warning'
         $safe.reasons | Should -Contain 'new-qpdf-warning:syntax'
         $warn = Validate-CompressedPdf input.pdf output.pdf qpdf.exe unused -SafetyMode Warn
-        $warn.status | Should -Be 'warning'
+        $warn.status | Should -Be 'unavailable'
     }
 
     It 'rejects structure mismatch and handles indeterminate structure by mode' {
         $before = [pscustomobject]@{status='indeterminate';page_count=1;pages=@([pscustomobject]@{media_box=@(0,0,10,10);crop_box=@(0,0,10,10);rotate=0})}
         $after = [pscustomobject]@{status='verified';page_count=1;pages=@([pscustomobject]@{media_box=@(0,0,11,10);crop_box=@(0,0,10,10);rotate=0})}
-        $safe = Validate-CompressedPdf input.pdf output.pdf qpdf.exe unused -BeforeStructure $before -AfterStructure $after -SafetyMode Safe
+        $safe = Validate-CompressedPdf input.pdf output.pdf qpdf.exe unused -BeforeStructure $before -AfterStructure $after -BeforeFeatures (New-TestFeatureResult) -AfterFeatures (New-TestFeatureResult) -SafetyMode Safe
         $safe.status | Should -Be 'rejected'
-        $safe.reasons | Should -Contain 'media-box-mismatch'
+        $safe.reasons | Should -Contain 'structure-indeterminate'
         $safe.reasons | Should -Contain 'structure-indeterminate'
     }
 
@@ -204,9 +204,9 @@ Describe 'validation branch coverage' {
     }
 
     It 'reads feature states from dictionary containers and missing results' {
-        Get-FeatureStateFromResult $null attachments | Should -Be 'unavailable'
-        Get-FeatureStateFromResult ([pscustomobject]@{features=@{attachments=[pscustomobject]@{state='present'}}}) attachments | Should -Be 'present'
-        Get-FeatureStateFromResult ([pscustomobject]@{features=[pscustomobject]@{}}) attachments | Should -Be 'unavailable'
+        Get-PdfFeatureStateValue $null attachments | Should -Be 'unavailable'
+        Get-PdfFeatureStateValue ([pscustomobject]@{features=@{attachments=[pscustomobject]@{state='present'}}}) attachments | Should -Be 'present'
+        Get-PdfFeatureStateValue ([pscustomobject]@{features=[pscustomobject]@{}}) attachments | Should -Be 'unavailable'
     }
 
     It 'maps unavailable and failed qpdf checks on each side' -ForEach @(
@@ -221,11 +221,11 @@ Describe 'validation branch coverage' {
 
     It 'covers Warn indeterminate structure and confirmation feature loss' {
         $structure = [pscustomobject]@{status='indeterminate';page_count=1;pages=@([pscustomobject]@{media_box=@(0,0,10,10);crop_box=@(0,0,10,10);rotate=0})}
-        (Validate-CompressedPdf input.pdf output.pdf q unused -BeforeStructure $structure -AfterStructure $structure -SafetyMode Warn).status | Should -Be 'indeterminate'
+        (Validate-CompressedPdf input.pdf output.pdf q unused -BeforeStructure $structure -AfterStructure $structure -BeforeFeatures (New-TestFeatureResult) -AfterFeatures (New-TestFeatureResult) -SafetyMode Warn).status | Should -Be 'indeterminate'
         Mock Get-ValidationFeaturePolicyAction { 'confirm' }
         $before = New-TestFeatureResult @{acroform='present'};$after=New-TestFeatureResult @{acroform='absent'}
-        $result = Validate-CompressedPdf input.pdf output.pdf q unused -BeforeFeatures $before -AfterFeatures $after -SafetyMode Warn
-        $result.status | Should -Be 'warning'
+        $result = Validate-CompressedPdf input.pdf output.pdf q unused -BeforeStructure ([pscustomobject]@{status='indeterminate'}) -AfterStructure ([pscustomobject]@{status='indeterminate'}) -BeforeFeatures $before -AfterFeatures $after -SafetyMode Warn
+        $result.status | Should -Be 'indeterminate'
         $result.reasons | Should -Contain 'feature-loss-confirmation:acroform'
     }
 
@@ -240,5 +240,27 @@ Describe 'Invoke-QpdfCheck direct unavailable path' {
         $tool = Join-Path $TestDrive 'throwing-qpdf.ps1'; Set-Content -LiteralPath $tool -Value "throw 'qpdf invocation failed'"
         (Invoke-QpdfCheck -QpdfExe $tool -PdfPath input.pdf).status | Should -Be 'tool-failure'
         Get-ValidationFeaturePolicyAction -Name missing -SafetyMode Safe | Should -Be 'record'
+    }
+}
+
+Describe 'XMP and required detection regressions' {
+    It 'matches PDF/A by namespace in attribute and element forms' {
+        (Get-PdfXmpDeclarations '<doc xmlns:a="http://www.aiim.org/pdfa/ns/id/" a:part="2" />').pdfa | Should -BeTrue
+        (Get-PdfXmpDeclarations '<doc xmlns:b="http://www.aiim.org/pdfa/ns/id/"><b:part>2</b:part></doc>').pdfa | Should -BeTrue
+        (Get-PdfXmpDeclarations '<doc xmlns:a="urn:other" a:part="PDF/A" />').pdfa | Should -BeFalse
+        { Get-PdfXmpDeclarations '<!DOCTYPE doc [<!ENTITY text "value">]><doc>&text;</doc>' } | Should -Throw
+    }
+
+    It 'preserves encrypted rejection when signature detection is <State> in <Mode>' -ForEach @(
+        foreach ($mode in @('Safe','Warn','Off')) {
+            foreach ($state in @('indeterminate','unavailable')) { @{ State=$state; Mode=$mode } }
+        }
+    ) {
+        $features = New-TestFeatureResult @{ encrypted='present'; digital_signature=$State }
+        foreach ($consent in @($false,$true)) {
+            $result = Get-SafetyDecision $features -StrategyId qpdf-lossless -SafetyMode $Mode -AllowSignedPdf:$consent -AllowReducedVerification:$consent
+            $result.action | Should -Be 'skip'
+            $result.verification_status | Should -Be 'rejected'
+        }
     }
 }

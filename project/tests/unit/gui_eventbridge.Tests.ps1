@@ -73,7 +73,7 @@ Describe 'gui.ps1 Invoke-Cancel ordering' {
     It 'tracks file-start and aborted status events with file attribution' {
         $script:guiText | Should -Match "'file-start'\s*\{"
         $script:guiText | Should -Match "'aborted'\s*\{"
-        $script:compressText | Should -Match 'event=''file-start'';\s*idx=\$idx;\s*file=\$file\.FullName'
+        $script:compressText | Should -Match 'event=''file-start'';\s*idx=\$idx;\s*file=\$inputPath'
         $script:compressText | Should -Match 'event=''aborted'';\s*reason=''cancel-marker'';\s*file=\[string\]\$item\.input_path'
     }
 
@@ -217,5 +217,30 @@ Describe 'gui.ps1 compression ratio summary' {
         $script:guiText | Should -Match 'function\s+Get-CompressionSummaryText'
         $script:guiText | Should -Match 'saved=\{1\}%'
         $script:guiText | Should -Match 'AutoEllipsis'
+    }
+}
+
+Describe 'GUI child exit reconciliation' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\..\_internal\gui-queue.ps1')
+    }
+
+    It 'fails only unreported items in the current run, preserves results, and permits explicit retry' {
+        $queue = New-GuiQueueState
+        $complete = New-GuiQueueItem (Join-Path $TestDrive 'complete.pdf')
+        $missing = New-GuiQueueItem (Join-Path $TestDrive 'missing.pdf')
+        $outside = New-GuiQueueItem (Join-Path $TestDrive 'outside.pdf')
+        $complete.state = 'ok'
+        $missing.state = 'running'
+        $outside.state = 'analyzing'
+        foreach ($item in @($complete,$missing,$outside)) { $queue.items.Add($item) }
+        Complete-GuiQueueRun -Items @($complete,$missing) -Reason 'child-result-missing'
+        Complete-GuiQueueRun -Items @($complete,$missing) -Reason 'child-start-failed'
+        $complete.state | Should -Be 'ok'
+        $missing.state | Should -Be 'fail'
+        $missing.result.fail_reason | Should -Be 'child-result-missing'
+        $outside.state | Should -Be 'analyzing'
+        (Test-RunAvailability -Queue $queue).enabled | Should -BeTrue
+        (Set-GuiQueueItemState -Item $missing -State 'analyzing').state | Should -Be 'analyzing'
     }
 }

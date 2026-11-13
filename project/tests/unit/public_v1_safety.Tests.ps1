@@ -80,6 +80,9 @@ Describe 'Public v1 safety and structure policy' {
         $signed = Get-SafetyDecision -Features $features -SafetyMode Safe -StrategyId 'qpdf-lossless'
         $signed.action | Should -Be 'skip'
         $signed.policy_reason | Should -Match 'signed-pdf'
+        foreach ($name in (Get-SafetyPolicyDefinition).features.PSObject.Properties.Name) {
+            if (!$features.features.PSObject.Properties[$name]) { $features.features | Add-Member -NotePropertyName $name -NotePropertyValue 'absent' }
+        }
         $allowed = Get-SafetyDecision -Features $features -SafetyMode Warn -StrategyId 'qpdf-lossless' -AllowSignedPdf
         $allowed.action | Should -Be 'continue'
         $raster = Get-SafetyDecision -Features ([pscustomobject]@{ features = [pscustomobject]@{
@@ -110,6 +113,9 @@ Describe 'Public v1 safety and structure policy' {
             layers = [pscustomobject]@{ state = 'present' }
             attachments = [pscustomobject]@{ state = 'present' }
         } }
+        foreach ($name in (Get-SafetyPolicyDefinition).features.PSObject.Properties.Name) {
+            if (!$features.features.PSObject.Properties[$name]) { $features.features | Add-Member -NotePropertyName $name -NotePropertyValue 'absent' }
+        }
         $safe = Get-SafetyDecision -Features $features -SafetyMode Safe -StrategyId 'qpdf-lossless'
         $safe.action | Should -Be 'continue'
         $safe.warnings | Should -Contain 'feature-present:acroform'

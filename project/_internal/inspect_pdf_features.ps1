@@ -121,13 +121,85 @@ function Get-PdfJsonContainerPresence {
     return [pscustomobject]@{ found = $true; present = $false }
 }
 
+function Get-PdfXmpDeclarations {
+    param([string]$Xml)
+    $result = @{ pdfa = $false; pdfx = $false }
+    if ([string]::IsNullOrWhiteSpace($Xml)) { return $result }
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 1048576
+    $reader = [Xml.XmlReader]::Create([IO.StringReader]::new($Xml), $settings)
+    try {
+        while ($reader.Read()) {
+            if ($reader.NodeType -ne [Xml.XmlNodeType]::Element) { continue }
+            do {
+                if ($reader.NamespaceURI -eq 'http://www.aiim.org/pdfa/ns/id/' -and $reader.LocalName -in @('part','conformance','rev','amd')) {
+                    $result.pdfa = $true
+                }
+                if ($reader.NamespaceURI -eq 'http://www.npes.org/pdfx/ns/id/' -and $reader.LocalName -in @('GTS_PDFXVersion','GTS_PDFXConformance')) {
+                    $result.pdfx = $true
+                }
+            } while ($reader.MoveToNextAttribute())
+            [void]$reader.MoveToElement()
+        }
+        return $result
+    } finally { $reader.Dispose() }
+}
+
+function Get-PdfXmpMetadata {
+    param([string]$PdfInfoExe,[string]$PdfPath,[int]$TimeoutMs = 10000,[int]$MaxBytes = 1048576)
+    if (!$PdfInfoExe -or !(Test-Path -LiteralPath $PdfInfoExe -PathType Leaf)) {
+        return @{ state = 'unavailable'; reason = 'pdfinfo-not-found'; declarations = @{} }
+    }
+    $process = [Diagnostics.Process]::new()
+    $started = $false
+    $deadline = [Threading.CancellationTokenSource]::new($TimeoutMs)
+    $buffer = [byte[]]::new(8192)
+    $bytes = [IO.MemoryStream]::new()
+    try {
+        $process.StartInfo.FileName = $PdfInfoExe
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        $process.StartInfo.ArgumentList.Add('-meta')
+        $process.StartInfo.ArgumentList.Add($PdfPath)
+        $started = $process.Start()
+        $stderr = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null, $deadline.Token)
+        $stdout = $process.StandardOutput.BaseStream
+        while (($count = $stdout.ReadAsync($buffer,0,$buffer.Length,$deadline.Token).GetAwaiter().GetResult()) -gt 0) {
+            if ($bytes.Length + $count -gt $MaxBytes) {
+                return @{ state = 'indeterminate'; reason = 'xmp-limit-exceeded'; declarations = @{} }
+            }
+            $bytes.Write($buffer,0,$count)
+        }
+        [void]$process.WaitForExitAsync($deadline.Token).GetAwaiter().GetResult()
+        [void]$stderr.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) {
+            return @{ state = 'indeterminate'; reason = 'pdfinfo-meta-failed'; declarations = @{} }
+        }
+        $xml = [Text.UTF8Encoding]::new($false,$true).GetString($bytes.ToArray()).TrimStart([char]0xFEFF)
+        return @{ state = 'available'; reason = 'pdfinfo-meta'; declarations = Get-PdfXmpDeclarations -Xml $xml }
+    } catch {
+        $reason = if ($deadline.IsCancellationRequested) { 'xmp-timeout' } else { 'xmp-read-failed' }
+        return @{ state = 'indeterminate'; reason = $reason; declarations = @{} }
+    } finally {
+        if ($started -and !$process.HasExited) { try { $process.Kill($true) } catch {} }
+        $bytes.Dispose()
+        $process.Dispose()
+        $deadline.Dispose()
+    }
+}
+
 function Get-PdfFeatures {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$PdfPath,
         [Parameter(Mandatory)][string]$QpdfExe,
         [string]$PdfSigExe,
-        [string]$PdfDetachExe
+        [string]$PdfDetachExe,
+        [string]$PdfInfoExe
     )
     $json = Get-PdfQpdfJsonText -QpdfExe $QpdfExe -PdfPath $PdfPath
     $features = [ordered]@{}
@@ -178,8 +250,6 @@ function Get-PdfFeatures {
     $signatureState = if ($signature) { 'present' } else { 'absent' }
     $features.digital_signature = New-PdfFeatureState -State $signatureState -Evidence 'qpdf JSON signature object/permission inspection' -Version $version
     $signals = @{
-        pdfa = @{ patterns = @('PDF/A','PDFA') }
-        pdfx = @{ patterns = @('PDF/X','PDFX') }
         acroform = @{ boolean = @('hasacroform'); patterns = @('/AcroForm') }
         xfa = @{ patterns = @('/XFA') }
         annotations = @{ containers = @('annotations','annots'); patterns = @('/Annots') }
@@ -208,6 +278,20 @@ function Get-PdfFeatures {
             $featureState = 'present'; $evidence = 'qpdf JSON explicit metadata marker'
         }
         $features[$name] = New-PdfFeatureState -State $featureState -Evidence $evidence -Version $version
+    }
+    $metadata = if ($PSBoundParameters.ContainsKey('PdfInfoExe')) {
+        Get-PdfXmpMetadata -PdfInfoExe $PdfInfoExe -PdfPath $PdfPath
+    } else {
+        @{ state = 'unavailable'; reason = 'pdfinfo-not-requested'; declarations = @{} }
+    }
+    $pdfx = @(Get-PdfJsonPropertyStates -Object $parsedJson -Names @('/GTS_PDFXVersion','/GTS_PDFXConformance') |
+        Where-Object { $_.value -is [string] -and $_.value -match '^(u:)?PDF/X' })
+    foreach ($name in @('pdfa','pdfx')) {
+        $state = if ($metadata.declarations[$name] -or ($name -eq 'pdfx' -and $pdfx.Count)) { 'present' }
+                 elseif ($metadata.state -eq 'available') { 'absent' }
+                 else { $metadata.state }
+        $features[$name] = New-PdfFeatureState -State $state -Evidence $metadata.reason -Detector 'pdfinfo-meta' -Version $version
+        $features[$name] | Add-Member -NotePropertyName conformance_status -NotePropertyValue 'not-run'
     }
     $warnings = @()
     if ($version -eq 'unknown') { $warnings += 'qpdf-json-version-unknown' }

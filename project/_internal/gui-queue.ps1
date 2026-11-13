@@ -14,9 +14,9 @@ $script:QueueStates = @('pending','analyzing','ready','running','ok','skip','fai
 $script:AllowedQueueTransitions = @{
     pending = @('analyzing','ready','skip','fail','cancelled')
     analyzing = @('ready','skip','fail','cancelled')
-    ready = @('running','cancelled')
+    ready = @('running','analyzing','cancelled')
     running = @('ok','skip','fail','cancelled')
-    ok = @(); skip = @(); fail = @(); cancelled = @('ready')
+    ok = @(); skip = @(); fail = @('analyzing'); cancelled = @('ready','analyzing')
 }
 
 function New-GuiQueueState {
@@ -28,7 +28,7 @@ function New-GuiQueueItem {
     return [pscustomobject]@{
         item_id = [Guid]::NewGuid().ToString('N'); input_path = [System.IO.Path]::GetFullPath($InputPath); state = 'pending'
         mode = $Mode; safety_mode = $SafetyMode; target_bytes = if ($null -ne $TargetBytes) { [long]$TargetBytes } else { $null }
-        strategy_id = $null; analysis = $null; result = $null; policy_reason = $null
+        strategy_id = $null; analysis = $null; result = $null; policy_reason = $null; retryable = $false
     }
 }
 
@@ -109,7 +109,7 @@ function Test-RunAvailability {
         [bool]$SafetyConfirmationPending = $false,
         [bool]$ChildProcessRunning = $false
     )
-    $ready = if ($Queue) { @($Queue.items | Where-Object { $_.state -in @('ready','cancelled') }).Count -gt 0 } else { $false }
+    $ready = if ($Queue) { @($Queue.items | Where-Object { $_.state -in @('ready','cancelled') -or ($_.state -eq 'fail' -and $_.PSObject.Properties['retryable'] -and $_.retryable) }).Count -gt 0 } else { $false }
     $reasons = @()
     if (-not $ready) { $reasons += 'no-ready-item' }
     if (-not $OutputValid) { $reasons += 'invalid-output' }
@@ -125,4 +125,15 @@ function Update-RunAvailability {
     $Button.Enabled = $availability.enabled
     if ($Button.PSObject.Properties['ToolTipText']) { $Button.ToolTipText = ($availability.reasons -join ', ') }
     return $availability
+}
+
+function Complete-GuiQueueRun {
+    param([object[]]$Items,[string]$Reason,[switch]$Cancelled)
+    foreach ($item in $Items) {
+        if ($item.state -notin @('running','analyzing')) { continue }
+        if ($Cancelled) { [void](Set-GuiQueueItemState -Item $item -State 'cancelled'); continue }
+        $item.result = [pscustomobject]@{ status = 'fail'; fail_reason = $Reason; verification_status = 'not-run' }
+        $item.retryable = $true
+        [void](Set-GuiQueueItemState -Item $item -State 'fail')
+    }
 }

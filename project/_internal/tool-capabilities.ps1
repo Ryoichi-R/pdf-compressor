@@ -79,8 +79,14 @@ function Get-ToolCapabilities {
 
 function Get-ToolCapability {
     param([Parameter(Mandatory)][object]$Capabilities,[Parameter(Mandatory)][string]$Capability)
-    if ($Capabilities.entries -is [System.Collections.IDictionary] -and $Capabilities.entries.Contains($Capability)) { return $Capabilities.entries[$Capability] }
-    if ($Capabilities.entries.PSObject.Properties[$Capability]) { return $Capabilities.entries.$Capability }
+    if ($Capabilities -is [System.Collections.IDictionary]) { $entries = $Capabilities['entries'] }
+    elseif ($Capabilities.PSObject.Properties['entries']) { $entries = $Capabilities.entries }
+    else { $entries = $null }
+    if ($entries -is [System.Collections.IDictionary]) {
+        if ($entries.Contains($Capability)) { return $entries[$Capability] }
+    } elseif ($null -ne $entries -and $entries.PSObject.Properties[$Capability]) {
+        return $entries.$Capability
+    }
     return [pscustomobject]@{ id = $Capability; found = $false; reason = 'unknown-capability'; path = $null }
 }
 

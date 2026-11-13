@@ -41,36 +41,13 @@ function Invoke-QpdfCheck {
     } catch { return [pscustomobject]@{ status = 'tool-failure'; exit_code = $null; warnings = @([pscustomobject]@{ category = 'unclassified-warning'; severity = 'unknown'; text = $_.Exception.Message }); raw = $_.Exception.Message } }
 }
 
-function Get-FeatureStateFromResult {
-    param([object]$FeatureResult,[string]$Name)
-    if ($null -eq $FeatureResult) { return 'unavailable' }
-    if ($FeatureResult.features) {
-        $container = $FeatureResult.features
-        if ($container -is [System.Collections.IDictionary] -and $container.Contains($Name)) {
-            $entry = $container[$Name]
-            if ($entry -and $entry.PSObject.Properties['state']) { return [string]$entry.state }
-        }
-        if ($container.PSObject.Properties[$Name]) {
-            $entry = $container.$Name
-            if ($entry -and $entry.PSObject.Properties['state']) { return [string]$entry.state }
-        }
-    }
-    return 'unavailable'
+if (-not (Get-Command Get-PdfFeatureStateValue -ErrorAction SilentlyContinue)) {
+    . (Join-Path $PSScriptRoot 'safety-policy.ps1')
 }
 
 function Get-ValidationFeaturePolicyAction {
-    param([Parameter(Mandatory)][string]$Name,[Parameter(Mandatory)][ValidateSet('Safe','Warn','Off')][string]$SafetyMode)
-    $policy = if (Get-Command Get-SafetyPolicyDefinition -ErrorAction SilentlyContinue) {
-        Get-SafetyPolicyDefinition
-    } else {
-        $path = Join-Path $PSScriptRoot 'data\safety-policy.json'
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return 'record' }
-        Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
-    }
-    if ($policy.features.PSObject.Properties[$Name] -and $policy.features.$Name.PSObject.Properties[$SafetyMode]) {
-        return [string]$policy.features.$Name.$SafetyMode
-    }
-    return 'record'
+    param([string]$Name,[string]$SafetyMode,[object]$Policy = (Get-SafetyPolicyDefinition))
+    Get-SafetyPolicyAction -Policy $Policy -FeatureName $Name -SafetyMode $SafetyMode
 }
 
 function Validate-CompressedPdf {
@@ -93,7 +70,7 @@ function Validate-CompressedPdf {
     $status = 'verified'
     if ($inputCheck.status -eq 'unavailable') { $status = 'unavailable'; $reasons += 'qpdf-input-unavailable' }
     elseif ($inputCheck.status -in @('error','tool-failure')) { $status = 'rejected'; $reasons += "qpdf-input-$($inputCheck.status)" }
-    if ($outputCheck.status -eq 'unavailable') { $status = 'unavailable'; $reasons += 'qpdf-unavailable' }
+    if ($outputCheck.status -eq 'unavailable') { $status = Select-StrongerVerification $status 'unavailable'; $reasons += 'qpdf-unavailable' }
     elseif ($outputCheck.status -in @('error','tool-failure')) { $status = 'rejected'; $reasons += "qpdf-output-$($outputCheck.status)" }
     elseif ($outputCheck.status -eq 'warning') {
         $inputCategories = @($inputCheck.warnings | ForEach-Object { $_.category })
@@ -111,40 +88,50 @@ function Validate-CompressedPdf {
         }
     }
     $structure = $null
-    if ($BeforeStructure -and $AfterStructure) {
+    if ($BeforeStructure -and $AfterStructure -and $BeforeStructure.status -eq 'verified' -and $AfterStructure.status -eq 'verified') {
         $structure = Compare-PdfStructureSnapshot -Before $BeforeStructure -After $AfterStructure -Tolerance $StructureBoxTolerance
-        if (-not $structure.equal) { $status = 'rejected'; $reasons += @($structure.reasons) }
-        if ($BeforeStructure.status -eq 'indeterminate' -or $AfterStructure.status -eq 'indeterminate') {
-            if ($SafetyMode -eq 'Safe') { $status = 'rejected' }
-            elseif ($status -eq 'verified') { $status = 'indeterminate' }
-            $reasons += 'structure-indeterminate'
-        }
+        if (!$structure.equal) { $status = 'rejected'; $reasons += @($structure.reasons) }
+    } else {
+        $structureStatus = if (!$BeforeStructure -or !$AfterStructure -or 'unavailable' -in @($BeforeStructure.status,$AfterStructure.status)) { 'unavailable' } else { 'indeterminate' }
+        $status = Select-StrongerVerification $status $structureStatus
+        if ($SafetyMode -eq 'Safe') { $status = 'rejected' }
+        $reasons += "structure-$structureStatus"
     }
+
+    $policy = Get-SafetyPolicyDefinition
     $losses = @()
-    if ($BeforeFeatures -and $AfterFeatures) {
-        foreach ($name in @('pdfa','pdfx','acroform','xfa','annotations','outlines','links','attachments','javascript','tagged','layers')) {
-            $before = Get-FeatureStateFromResult $BeforeFeatures $name
-            $after = Get-FeatureStateFromResult $AfterFeatures $name
-            if ($before -eq 'present' -and $after -eq 'absent') {
-                $directive = Get-ValidationFeaturePolicyAction -Name $name -SafetyMode $SafetyMode
-                switch ($directive) {
-                    'preserve' { $losses += $name; $reasons += "feature-loss:$name" }
-                    'warn' { $reasons += "feature-loss-warning:$name"; if ($status -eq 'verified') { $status = 'warning' } }
-                    'confirm' { $reasons += "feature-loss-confirmation:$name"; if ($SafetyMode -eq 'Safe') { $status = 'rejected' } elseif ($status -eq 'verified') { $status = 'warning' } }
-                    default { $reasons += "feature-loss-recorded:$name" }
+    $syntaxAvailable = 'unavailable' -notin @($inputCheck.status,$outputCheck.status)
+    foreach ($name in $policy.features.PSObject.Properties.Name) {
+        $before = Get-PdfFeatureStateValue -Features $BeforeFeatures -Name $name
+        $after = Get-PdfFeatureStateValue -Features $AfterFeatures -Name $name
+        $directive = Get-ValidationFeaturePolicyAction -Policy $policy -Name $name -SafetyMode $SafetyMode
+        if ($name -in $policy.required_detection_features -or $directive -eq 'preserve' -or
+            ($SafetyMode -ne 'Safe' -and $directive -ne 'record')) {
+            foreach ($state in @($before,$after) | Select-Object -Unique) {
+                if ($state -in @('unavailable','indeterminate')) {
+                    $status = Select-StrongerVerification $status $state
+                    $reasons += "feature-$($state):$name"
+                    if ($SafetyMode -eq 'Safe') { $status = 'rejected' }
                 }
             }
         }
-        if ($losses.Count -gt 0 -and $SafetyMode -eq 'Safe') { $status = 'rejected' }
-        if ((Get-FeatureStateFromResult $BeforeFeatures 'digital_signature') -eq 'present') {
-            $reasons += 'signature-preservation-not-claimed'
-            if ($status -eq 'verified') { $status = 'warning' }
+        if ($before -eq 'present' -and $after -eq 'absent' -and $name -notin $policy.required_detection_features) {
+            switch ($directive) {
+                'preserve' { $losses += $name; $reasons += "feature-loss:$name"; if ($SafetyMode -eq 'Safe') { $status = 'rejected' } }
+                'warn' { $reasons += "feature-loss-warning:$name"; $status = Select-StrongerVerification $status 'warning' }
+                'confirm' { $reasons += "feature-loss-confirmation:$name"; $status = Select-StrongerVerification $status 'warning' }
+                default { $reasons += "feature-loss-recorded:$name" }
+            }
         }
+    }
+    if ((Get-PdfFeatureStateValue -Features $BeforeFeatures -Name 'digital_signature') -eq 'present') {
+        $reasons += 'signature-preservation-not-claimed'
+        $status = Select-StrongerVerification $status 'warning'
     }
     return [pscustomobject]@{
         status = $status
         verification_status = $status
-        accepted = ($status -in @('verified','warning'))
+        accepted = ($syntaxAvailable -and ($status -in @('verified','warning') -or ($SafetyMode -ne 'Safe' -and $status -in @('indeterminate','unavailable'))))
         qpdf_check = [pscustomobject]@{ input_exit = $inputCheck.exit_code; output_exit = $outputCheck.exit_code; input_status = $inputCheck.status; output_status = $outputCheck.status; new_warnings = @($reasons | Where-Object { $_ -like 'new-qpdf-warning:*' }) }
         structure = $structure
         features = [pscustomobject]@{ losses = @($losses) }

@@ -19,26 +19,34 @@ function Get-SafetyPolicyDefinition {
     return Get-Content -LiteralPath $script:SafetyPolicyPath -Raw -Encoding UTF8 | ConvertFrom-Json
 }
 
+function Get-SafetyProperty {
+    param([object]$Object,[string]$Name)
+    if ($Object -is [System.Collections.IDictionary]) { return $Object[$Name] }
+    if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { return $Object.$Name }
+}
+
 function Get-PdfFeatureStateValue {
     param([object]$Features,[string]$Name)
-    if ($null -eq $Features) { return 'unavailable' }
-    if ($Features.PSObject.Properties['features'] -and $Features.features) {
-        $container = $Features.features
-        if ($container -is [System.Collections.IDictionary] -and $container.Contains($Name)) {
-            $entry = $container[$Name]
-            if ($entry -and $entry.PSObject.Properties['state']) { return [string]$entry.state }
-        }
-        if ($container.PSObject.Properties[$Name]) {
-            $entry = $container.$Name
-            if ($entry -and $entry.PSObject.Properties['state']) { return [string]$entry.state }
-        }
-    }
-    if ($Features.PSObject.Properties[$Name]) {
-        $entry = $Features.$Name
-        if ($entry.PSObject.Properties['state']) { return [string]$entry.state }
-        return [string]$entry
-    }
+    $container = Get-SafetyProperty $Features 'features'
+    if ($null -eq $container) { $container = $Features }
+    $entry = Get-SafetyProperty $container $Name
+    $state = if ($entry -is [string]) { $entry } else { Get-SafetyProperty $entry 'state' }
+    if ($state -in @('present','absent','indeterminate','unavailable')) { return $state }
     return 'unavailable'
+}
+
+function Select-StrongerVerification {
+    param([string]$Current,[string]$Proposed)
+    $order = @('not-run','verified','warning','indeterminate','unavailable','rejected')
+    if ([array]::IndexOf($order,$Proposed) -gt [array]::IndexOf($order,$Current)) { return $Proposed }
+    return $Current
+}
+
+function Select-StrongerSafetyAction {
+    param([string]$Current,[string]$Proposed)
+    $order = @('continue','confirm','unavailable','skip')
+    if ([array]::IndexOf($order,$Proposed) -gt [array]::IndexOf($order,$Current)) { return $Proposed }
+    return $Current
 }
 
 function Get-SafetyPolicyAction {
@@ -75,14 +83,14 @@ function Get-SafetyDecision {
     $presentFeatures = @()
 
     if ($encrypted -eq 'present') {
-        $action = 'skip'; $reasons += 'encrypted'; $verification = 'rejected'
+        $action = Select-StrongerSafetyAction $action 'skip'; $reasons += 'encrypted'; $verification = Select-StrongerVerification $verification 'rejected'
     }
     if ($signature -eq 'present') {
         $presentFeatures += 'digital_signature'
         if (-not $AllowSignedPdf) {
-            $action = 'skip'; $reasons += 'signed-pdf'; $verification = 'rejected'
+            $action = Select-StrongerSafetyAction $action 'skip'; $reasons += 'signed-pdf'; $verification = Select-StrongerVerification $verification 'rejected'
         } else {
-            $warnings += 'signed-pdf-explicitly-allowed-signature-not-preserved'; $reasons += 'signed-pdf-allowed'; $verification = 'warning'
+            $warnings += 'signed-pdf-explicitly-allowed-signature-not-preserved'; $reasons += 'signed-pdf-allowed'; $verification = Select-StrongerVerification $verification 'warning'
         }
     }
 
@@ -93,39 +101,43 @@ function Get-SafetyDecision {
             $presentFeatures += $name
             switch ($directive) {
                 'skip' {
-                    $action = 'skip'; $verification = 'rejected'; $reasons += "feature-policy-skip:$name"
+                    $action = Select-StrongerSafetyAction $action 'skip'; $verification = Select-StrongerVerification $verification 'rejected'; $reasons += "feature-policy-skip:$name"
                 }
                 'confirm' {
                     if ($SafetyMode -eq 'Safe') {
-                        $action = 'skip'; $verification = 'rejected'; $reasons += "feature-policy-confirm:$name"
+                        $action = Select-StrongerSafetyAction $action 'skip'; $verification = Select-StrongerVerification $verification 'rejected'; $reasons += "feature-policy-confirm:$name"
                     } elseif (-not $AllowReducedVerification) {
-                        $action = 'confirm'; $verification = 'indeterminate'; $reasons += "feature-policy-confirm:$name"; $warnings += "feature-confirmation-required:$name"
+                        $action = Select-StrongerSafetyAction $action 'confirm'; $verification = Select-StrongerVerification $verification 'indeterminate'; $reasons += "feature-policy-confirm:$name"; $warnings += "feature-confirmation-required:$name"
                     } else {
-                        $verification = 'warning'; $warnings += "feature-confirmation-accepted:$name"
+                        $verification = Select-StrongerVerification $verification 'warning'; $warnings += "feature-confirmation-accepted:$name"
                     }
                 }
                 'warn' { $warnings += "feature-present:$name" }
                 'preserve' { $preserveFeatures += $name }
                 default { }
             }
-        } elseif ($state -eq 'indeterminate' -and $name -notin $requiredDetectionFeatures -and $directive -ne 'record') {
+        } elseif ($state -in @('indeterminate','unavailable') -and $name -notin $requiredDetectionFeatures -and ($directive -eq 'preserve' -or ($SafetyMode -eq 'Warn' -and $directive -ne 'record'))) {
             $indeterminate += $name
         }
     }
 
-    if ($StrategyId -in $regenerationStrategyIds) {
+    if ($StrategyId -in $regenerationStrategyIds -or $StrategyId -eq 'ocr') {
         foreach ($name in @('pdfa','pdfx')) {
             if ((Get-PdfFeatureStateValue -Features $Features -Name $name) -eq 'present') {
+                if ($SafetyMode -eq 'Safe') {
+                    $action = Select-StrongerSafetyAction $action 'skip'
+                    $verification = Select-StrongerVerification $verification 'rejected'
+                }
                 $preserveFeatures += $name
                 $warnings += "standards-regeneration-warning:$name"
                 $reasons += "standards-preservation-required:$name"
-                if ($verification -eq 'verified') { $verification = 'warning' }
+                if ($verification -eq 'verified') { $verification = Select-StrongerVerification $verification 'warning' }
             }
         }
     }
 
     if ($StrategyId -in $rasterStrategyIds -and -not $AllowFullPageRaster) {
-        $action = 'skip'; $reasons += 'full-page-raster-consent-required'; $verification = 'rejected'
+        $action = Select-StrongerSafetyAction $action 'skip'; $reasons += 'full-page-raster-consent-required'; $verification = Select-StrongerVerification $verification 'rejected'
     }
 
     # A full-page raster destroys interactive/semantic structures even when
@@ -138,34 +150,28 @@ function Get-SafetyDecision {
             if ($directive -eq 'record') { continue }
             $reasons += "full-page-raster-feature:$name"
             if ($SafetyMode -eq 'Safe') {
-                $action = 'skip'; $verification = 'rejected'
+                $action = Select-StrongerSafetyAction $action 'skip'; $verification = Select-StrongerVerification $verification 'rejected'
             } elseif ($SafetyMode -eq 'Warn' -and -not $AllowReducedVerification) {
-                $action = 'confirm'; $verification = 'indeterminate'; $warnings += "full-page-raster-feature-confirmation-required:$name"
+                $action = Select-StrongerSafetyAction $action 'confirm'; $verification = Select-StrongerVerification $verification 'indeterminate'; $warnings += "full-page-raster-feature-confirmation-required:$name"
             } else {
-                $verification = 'warning'; $warnings += "full-page-raster-feature-risk:$name"
+                $verification = Select-StrongerVerification $verification 'warning'; $warnings += "full-page-raster-feature-risk:$name"
             }
         }
     }
 
-    if ($indeterminate.Count -gt 0) {
-        $reasons += @($indeterminate | ForEach-Object { "feature-indeterminate:$_" })
+    foreach ($name in (@($requiredDetectionFeatures) + @($indeterminate))) {
+        $state = Get-PdfFeatureStateValue -Features $Features -Name $name
+        if ($state -notin @('unavailable','indeterminate')) { continue }
+        $reasons += "feature-$($state):$name"
+        $verification = Select-StrongerVerification $verification $state
         if ($SafetyMode -eq 'Safe') {
-            $action = 'skip'; $verification = 'indeterminate'
-        } elseif (-not $AllowReducedVerification) {
-            $action = 'confirm'; $verification = 'indeterminate'; $warnings += 'reduced-verification-consent-required'
+            $action = Select-StrongerSafetyAction $action 'unavailable'
+        } elseif ($SafetyMode -eq 'Warn' -and !$AllowReducedVerification) {
+            $action = Select-StrongerSafetyAction $action 'confirm'
+            $warnings += 'reduced-verification-consent-required'
         } else {
-            $verification = 'warning'; $warnings += 'reduced-verification-accepted'
+            $warnings += 'reduced-verification-accepted'
         }
-    }
-    $unavailable = @()
-    foreach ($name in $requiredDetectionFeatures) {
-        if ((Get-PdfFeatureStateValue -Features $Features -Name $name) -eq 'unavailable') { $unavailable += $name }
-    }
-    if ($unavailable.Count -gt 0) {
-        $reasons += @($unavailable | ForEach-Object { "feature-unavailable:$_" })
-        if ($SafetyMode -eq 'Safe') { $action = 'unavailable'; $verification = 'unavailable' }
-        elseif (-not $AllowReducedVerification) { $action = 'confirm'; $verification = 'unavailable'; $warnings += 'reduced-verification-consent-required' }
-        else { $verification = 'warning'; $warnings += 'reduced-verification-accepted' }
     }
     return [pscustomobject]@{
         action = $action

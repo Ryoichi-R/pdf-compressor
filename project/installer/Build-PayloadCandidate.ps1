@@ -18,7 +18,12 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
 $dependencyLedger = Join-Path $PSScriptRoot 'portable-dependencies.json'
 $entryRenderer = Join-Path $PSScriptRoot 'New-PayloadEntryBat.ps1'
-$productVersion = '1.1.0'
+[xml]$buildProperties = Get-Content -LiteralPath (Join-Path $projectRoot 'Directory.Build.props') -Raw
+$versionNodes = $buildProperties.SelectNodes('/Project/PropertyGroup/VersionPrefix')
+if ($versionNodes.Count -ne 1 -or $versionNodes[0].InnerText -notmatch '^\d+\.\d+\.\d+$') {
+    throw 'Directory.Build.props must define exactly one semantic VersionPrefix.'
+}
+$productVersion = $versionNodes[0].InnerText
 
 if ($Runtime -eq 'win-arm64' -and [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::Arm64) {
     throw 'A win-arm64 candidate must be built and validated on a native ARM64 host.'

@@ -185,6 +185,40 @@ Describe 'Invoke-CompressOne measured core paths' {
         Should -Invoke Validate-CompressedPdf -Times 1
     }
 
+    It 'reports validation for the saved candidate when a later attempt was rejected' {
+        $qpdf = Join-Path $TestDrive 'multiple-qpdf.exe'
+        $pdfinfo = Join-Path $TestDrive 'multiple-pdfinfo.exe'
+        Set-Content -LiteralPath $qpdf -Value 'test'
+        Set-Content -LiteralPath $pdfinfo -Value 'test'
+        $script:tools.qpdf = $qpdf
+        $script:tools.pdfinfo = $pdfinfo
+        $previousStrategy = $script:StrategyOverride
+        $script:StrategyOverride = 'auto'
+        $script:candidateValidation = 0
+        Mock Get-StrategyCandidates {
+            [pscustomobject]@{ strategy_id='qpdf-lossless' }
+            [pscustomobject]@{ strategy_id='gs-light-regenerate' }
+        }
+        Mock Get-PdfStructureSnapshot { [pscustomobject]@{status='verified';page_count=1;pages=@()} }
+        Mock Get-PdfFeatures { [pscustomobject]@{features=@{}} }
+        Mock Get-SafetyDecision { [pscustomobject]@{action='continue';policy_reason='safe';verification_status='verified';reasons=@();warnings=@()} }
+        Mock Validate-CompressedPdf {
+            $script:candidateValidation++
+            if ($script:candidateValidation -eq 1) {
+                return [pscustomobject]@{accepted=$true;status='verified';reasons=@('accepted-first')}
+            }
+            [pscustomobject]@{accepted=$false;status='rejected';reasons=@('rejected-second')}
+        }
+        try { $result = Invoke-CompressOne -Pdf $script:pdf -Tools $script:tools -Strategies $script:strategies -OutputContext $script:context -ItemTargetBytes 50 }
+        finally { $script:StrategyOverride = $previousStrategy }
+        $result.status | Should -Be 'ok'
+        $result.strategy_id | Should -Be 'qpdf-lossless'
+        $result.attempt_count | Should -Be 2
+        $result.verification_status | Should -Be 'verified'
+        $result.verification_reasons | Should -Contain 'accepted-first'
+        $result.verification_reasons | Should -Not -Contain 'rejected-second'
+    }
+
     It 'reports target-no-valid-candidate after bounded attempts fail' {
         Mock Invoke-Qpdf { [pscustomobject]@{success=$false;exitCode=9;tool='qpdf'} }
         $result = Invoke-CompressOne -Pdf $script:pdf -Tools $script:tools -Strategies $script:strategies -OutputContext $script:context -ItemSafetyMode Off -ItemTargetBytes 50
@@ -199,6 +233,28 @@ Describe 'Invoke-CompressOne measured core paths' {
         $result = Invoke-CompressOne -Pdf $script:pdf -Tools $script:tools -Strategies $script:strategies -OutputContext $script:context -ItemSafetyMode Off -ItemEnableOcr $true -ItemOcrLanguages @('eng')
         $result.fail_reason | Should -Be 'ocr-unavailable'
         $result.ocr_status | Should -Be 'skipped'
+    }
+
+    It 'uses the final OCR bytes for target and save decisions (<Size>)' -ForEach @(
+        @{Size=30;Status='ok';Met=$true;Stop=$null},
+        @{Size=50;Status='ok';Met=$true;Stop=$null},
+        @{Size=70;Status='ok';Met=$false;Stop='target-not-met'},
+        @{Size=1000;Status='fail';Met=$false;Stop='target-no-valid-candidate'}
+    ) {
+        Mock Get-OcrCapabilities { [pscustomobject]@{available=$true} }
+        Mock Invoke-OcrProvider {
+            param($OcrCapabilities,$InputPdf,$OutputPdf)
+            [IO.File]::WriteAllBytes($OutputPdf,[byte[]]::new($Size))
+            [pscustomobject]@{success=$true;status='applied'}
+        }
+        Mock Get-PdfStructureSnapshot { [pscustomobject]@{status='verified';page_count=1;pages=@();reasons=@()} }
+        Mock Get-PdfFeatures { [pscustomobject]@{features=[pscustomobject]@{}} }
+        Mock Validate-CompressedPdf { [pscustomobject]@{accepted=$true;status='verified';reasons=@()} }
+        $result = Invoke-CompressOne -Pdf $script:pdf -Tools $script:tools -Strategies $script:strategies -OutputContext $script:context -ItemSafetyMode Off -ItemTargetBytes 50 -ItemEnableOcr $true -ItemOcrLanguages @('eng')
+        $result.status | Should -Be $Status
+        $result.target_met | Should -Be $Met
+        $result.stop_reason | Should -Be $Stop
+        $result.compressed | Should -Be $Size
     }
 
     It 'promotes a validated OCR result' {
@@ -258,5 +314,41 @@ Describe 'compress formatting helpers' {
         $script:StatusJson = $true
         Write-ResultLine -Res ([pscustomobject]$base) -Jsonl $log -Index 2 -EmitStatusJson $true
         (Get-Content -LiteralPath $log).Count | Should -Be 2
+    }
+}
+
+Describe 'OCR capability and provider' {
+    It 'uses capabilities from the production resolver and from JSON' {
+        $tess = Join-Path $TestDrive 'tesseract.ps1'
+        $provider = Join-Path $TestDrive 'ocrmypdf.ps1'
+        Set-Content -LiteralPath $tess -Value @(
+            'if ($args[0] -eq ''--list-langs'') { ''List of available languages (1):''; ''eng'' }',
+            'else { ''tesseract test'' }',
+            '$global:LASTEXITCODE = 0'
+        )
+        Set-Content -LiteralPath $provider -Value @(
+            'if ($args[0] -eq ''--version'') { ''ocrmypdf test'' }',
+            'else { [IO.File]::WriteAllBytes($args[-1], [byte[]]@(1,2,3)) }',
+            '$global:LASTEXITCODE = 0'
+        )
+        Mock Find-ToolExecutable {
+            if ($Name -eq 'ocrmypdf') { return $provider }
+            if ($Name -eq 'tesseract') { return $tess }
+        }
+        $caps = Get-ToolCapabilities
+        foreach ($model in @($caps, ($caps | ConvertTo-Json -Depth 6 | ConvertFrom-Json))) {
+            $ocr = Get-OcrCapabilities -Capabilities $model
+            $ocr.supported | Should -BeTrue
+            $ocr.available_languages | Should -Contain 'eng'
+            (Test-OcrRequest -OcrCapabilities $ocr -Languages @('eng')).allowed | Should -BeTrue
+            (Test-OcrRequest -OcrCapabilities $ocr -Languages @('jpn')).allowed | Should -BeFalse
+            $out = Join-Path $TestDrive 'ocr.pdf'
+            (Invoke-OcrProvider -OcrCapabilities $ocr -InputPdf 'input.pdf' -OutputPdf $out -Languages @('eng')).success | Should -BeTrue
+            (Invoke-OcrProvider -OcrCapabilities $ocr -InputPdf 'input.pdf' -OutputPdf $out -Languages @('jpn')).status | Should -Be 'unavailable'
+        }
+        (Get-OcrCapabilities -Capabilities ([pscustomobject]@{ entries = [ordered]@{} })).reason | Should -Be 'ocr-provider-not-found'
+        (Get-OcrCapabilities -Capabilities ([pscustomobject]@{ entries = [ordered]@{ ocrmypdf = $caps.entries.ocrmypdf } })).reason | Should -Be 'ocr-tesseract-not-found'
+        { ConvertTo-OcrLanguageList -Languages @() } | Should -Throw
+        { ConvertTo-OcrLanguageList -Languages @('unknown') } | Should -Throw
     }
 }

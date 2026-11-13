@@ -25,6 +25,10 @@ class PathGuardException : System.Exception {
     PathGuardException([string]$message) : base($message) {}
 }
 
+class PdfInputIOException : System.IO.IOException {
+    PdfInputIOException([string]$message) : base($message) {}
+}
+
 $script:ToolRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 
 function Get-PdfCompressorRoot {
@@ -138,6 +142,47 @@ function Test-WritePathInsideTool {
     }
 }
 
+function Assert-InputDirectoryCaseInsensitive {
+    param([string]$Path)
+
+    if (!$IsWindows) { return }
+    if (!('PdfCompressor.DirectoryCase' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace PdfCompressor {
+    public static class DirectoryCase {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, out uint flags, uint size);
+
+        public static int Query(string path, out uint flags) {
+            flags = 0;
+            using (var handle = CreateFile(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+                if (handle.IsInvalid) return Marshal.GetLastWin32Error();
+                if (GetFileInformationByHandleEx(handle, 23, out flags, 4)) return 0;
+                int error = Marshal.GetLastWin32Error();
+                return error == 1 || error == 50 ? 0 : error;
+            }
+        }
+    }
+}
+"@
+    }
+    $flags = [uint32]0
+    $errorCode = [PdfCompressor.DirectoryCase]::Query($Path, [ref]$flags)
+    if ($errorCode -in @(2,3,5,32,33)) {
+        throw [PdfInputIOException]::new("input-io: cannot inspect directory '$Path' (Win32 $errorCode).")
+    }
+    if ($errorCode) { throw [PathGuardException]::new("input-guard: cannot determine directory case behavior '$Path' (Win32 $errorCode).") }
+    if ($flags -band 1) { throw [PathGuardException]::new("input-guard: case-sensitive directory is unsupported ($Path).") }
+}
+
 function Assert-InputPathReadable {
     <#
     .SYNOPSIS
@@ -165,12 +210,34 @@ function Assert-InputPathReadable {
         throw [PathGuardException]::new("input-guard: relative input path is not supported ($InputPath).")
     }
 
-    $full = [System.IO.Path]::GetFullPath($InputPath)
-    if (-not (Test-Path -LiteralPath $full)) {
-        throw [PathGuardException]::new("input-guard: input path not found ($full).")
+    try { $full = [IO.Path]::GetFullPath($InputPath) }
+    catch { throw [PathGuardException]::new("input-guard: invalid input path ($InputPath).") }
+    if ($IsWindows -and $full -notmatch '^[A-Za-z]:\\[^:]*$') {
+        throw [PathGuardException]::new("input-guard: invalid local input path ($full).")
     }
-    Assert-NoReparseAncestor -TargetPath $full
-    $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+    $cursor = $full
+    $item = $null
+    $ioFailure = $null
+    while ($cursor) {
+        try {
+            $attributes = [IO.File]::GetAttributes($cursor)
+            if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw [PathGuardException]::new("input-guard: reparse point in ancestor ($cursor).")
+            }
+            if ($attributes -band [IO.FileAttributes]::Directory) {
+                Assert-InputDirectoryCaseInsensitive -Path $cursor
+            }
+            if ($cursor -eq $full) { $item = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop }
+        } catch [PathGuardException] { throw }
+        catch {
+            if (!$ioFailure) { $ioFailure = $_.Exception.Message }
+        }
+        $cursor = [IO.Path]::GetDirectoryName($cursor)
+    }
+    if (!$item -and !$AllowDirectory -and [IO.Path]::GetExtension($full) -ine '.pdf') {
+        throw [PathGuardException]::new("input-guard: input is not a PDF ($full).")
+    }
+    if ($ioFailure) { throw [PdfInputIOException]::new("input-io: cannot read '$full': $ioFailure") }
     if ($item.PSIsContainer) {
         if (-not $AllowDirectory) {
             throw [PathGuardException]::new("input-guard: directory input is not allowed here ($full).")

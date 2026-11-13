@@ -30,10 +30,49 @@ function New-DefaultInputManifest {
 function ConvertTo-AbsolutePdfInput {
     param([Parameter(Mandatory)][string]$InputPath)
     if ([string]::IsNullOrWhiteSpace($InputPath)) { throw 'manifest: input_path is empty.' }
-    $resolved = [System.IO.Path]::GetFullPath($InputPath)
-    $check = Assert-InputPathReadable -InputPath $resolved
+    $check = Assert-InputPathReadable -InputPath $InputPath
+    $resolved = $check.path
     if ($check.kind -ne 'file') { throw "manifest: item is not a PDF file ($resolved)." }
     return $check.path
+}
+
+function Get-PdfInputEntries {
+    param([string]$InputPath)
+    try { $check = Assert-InputPathReadable -InputPath ([IO.Path]::GetFullPath($InputPath)) -AllowDirectory }
+    catch [PdfInputIOException] {
+        [pscustomobject]@{ path = [IO.Path]::GetFullPath($InputPath); error = $_.Exception.Message }
+        return
+    }
+    if ($check.kind -eq 'file') {
+        [pscustomobject]@{ path = $check.path; error = $null }
+        return
+    }
+
+    $directories = [System.Collections.Generic.Queue[string]]::new()
+    $directories.Enqueue($check.path)
+    while ($directories.Count) {
+        $directory = $directories.Dequeue()
+        try {
+            $null = Assert-InputPathReadable -InputPath $directory -AllowDirectory
+            $children = @(Get-ChildItem -LiteralPath $directory -ErrorAction Stop)
+        } catch [PathGuardException] { throw }
+        catch {
+            [pscustomobject]@{ path = $directory; error = $_.Exception.Message }
+            continue
+        }
+        foreach ($child in $children) {
+            if ($child.PSIsContainer) {
+                if (!($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $directories.Enqueue($child.FullName) }
+            } elseif ($child.Extension -ieq '.pdf' -and $child.Name -notlike '*.compressed.pdf') {
+                try {
+                    $path = ConvertTo-AbsolutePdfInput -InputPath $child.FullName
+                    [pscustomobject]@{ path = $path; error = $null }
+                } catch [PdfInputIOException] {
+                    [pscustomobject]@{ path = $child.FullName; error = $_.Exception.Message }
+                }
+            }
+        }
+    }
 }
 
 function New-InputManifestFromPath {
@@ -51,25 +90,21 @@ function New-InputManifestFromPath {
     if ($Mode -notin @('auto','high-quality','standard','minimum-size')) { throw "manifest: invalid mode '$Mode'." }
     if ($SafetyMode -notin @('Safe','Warn','Off')) { throw "manifest: invalid safety mode '$SafetyMode'." }
     if ($null -ne $TargetBytes -and [long]$TargetBytes -le 0) { throw 'manifest: target_bytes must be positive.' }
-    $check = Assert-InputPathReadable -InputPath ([System.IO.Path]::GetFullPath($InputPath)) -AllowDirectory
-    $files = if ($check.kind -eq 'directory') {
-        @(Get-ChildItem -LiteralPath $check.path -Recurse -File -Filter '*.pdf' -ErrorAction Stop |
-            Where-Object { $_.Name -notlike '*.compressed.pdf' } |
-            ForEach-Object { ConvertTo-AbsolutePdfInput -InputPath $_.FullName })
-    } else { @($check.path) }
+    $files = @(Get-PdfInputEntries -InputPath $InputPath)
     $manifest = New-DefaultInputManifest
     $manifest.defaults.mode = $Mode
     $manifest.defaults.safety_mode = $SafetyMode
     $manifest.defaults.target_bytes = if ($null -ne $TargetBytes) { [long]$TargetBytes } else { $null }
     $manifest.defaults.ocr = [pscustomobject]@{ enabled = [bool]$EnableOcr; languages = @($OcrLanguages) }
     $seen = @{}
-    $items = foreach ($file in $files) {
+    $items = foreach ($entry in $files) {
+        $file = $entry.path
         $key = $file.ToLowerInvariant()
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
         [pscustomobject]@{
             item_id = [Guid]::NewGuid().ToString('N')
-            input_path = $file; mode = $null; safety_mode = $null; target_bytes = $null
+            input_path = $file; input_error = $entry.error; mode = $null; safety_mode = $null; target_bytes = $null
             ocr = $null; output_root = $null; allow_signed_pdf = [bool]$AllowSignedPdf
             allow_full_page_raster = [bool]$AllowFullPageRaster
         }
@@ -143,9 +178,12 @@ function Read-InputManifest {
     if ($manifest.defaults.mode -notin @('auto','high-quality','standard','minimum-size')) { throw 'manifest: invalid default mode.' }
     if ($manifest.defaults.safety_mode -notin @('Safe','Warn','Off')) { throw 'manifest: invalid default safety_mode.' }
     $seen = @{}
+    $seenIds = @{}
     $normalizedItems = foreach ($item in $items) {
         $pathValue = [string](Get-ManifestPropertyValue $item 'input_path' '')
-        $path = ConvertTo-AbsolutePdfInput -InputPath $pathValue
+        $inputError = $null
+        try { $path = ConvertTo-AbsolutePdfInput -InputPath $pathValue }
+        catch [PdfInputIOException] { $path = [IO.Path]::GetFullPath($pathValue); $inputError = $_.Exception.Message }
         $key = $path.ToLowerInvariant()
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
@@ -160,9 +198,14 @@ function Read-InputManifest {
         if (($allowSigned -or $allowRaster) -and -not $AllowRiskConsents) {
             throw "manifest: risk consent for '$path' requires explicit acceptance."
         }
+        $itemId = [string](Get-ManifestPropertyValue $item 'item_id')
+        if (!$itemId) { $itemId = [Guid]::NewGuid().ToString('N') }
+        if ($seenIds.ContainsKey($itemId)) { throw "manifest: duplicate item_id '$itemId'." }
+        $seenIds[$itemId] = $true
         [pscustomobject]@{
-            item_id = [Guid]::NewGuid().ToString('N')
+            item_id = $itemId
             input_path = $path
+            input_error = $inputError
             mode = $itemMode
             safety_mode = $itemSafety
             target_bytes = $itemTarget

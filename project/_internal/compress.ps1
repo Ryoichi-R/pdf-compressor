@@ -131,6 +131,20 @@ function Get-ResultProperty {
     return Get-OptionalProperty -Object $Object -Name $Name -Default $Default
 }
 
+function Get-CompressionPdfFeatures {
+    param([string]$PdfPath,[object]$Tools)
+    Get-PdfFeatures -PdfPath $PdfPath -QpdfExe ([string](Get-ResultProperty $Tools 'qpdf')) -PdfInfoExe ([string](Get-ResultProperty $Tools 'pdfinfo')) -PdfSigExe ([string](Get-ResultProperty $Tools 'pdfsig')) -PdfDetachExe ([string](Get-ResultProperty $Tools 'pdfdetach'))
+}
+
+function New-FailedPdfAnalysis {
+    param([object]$Result)
+    [ordered]@{
+        status = 'fail'; page_count = $null; image_ratio = $null; avg_dpi = $null; has_images = $null
+        selection_reason = $null; strategy_id = $null; verification_status = 'not-run'; verification_reasons = @()
+        safety_action = 'unavailable'; policy_reason = $Result.fail_reason; features = $null; warnings = @($Result.warnings)
+    }
+}
+
 function Invoke-CompressOne {
     [CmdletBinding()]
     param(
@@ -167,17 +181,17 @@ function Invoke-CompressOne {
         original = [long]$Pdf.Length; compressed = 0L; ratio_pct = 0; fail_reason = $null; warnings = @()
         mode = $modeEffective; safety_mode = $safetyEffective; features = $null; selection_reason = $null
         verification_status = 'not-run'; verification_reasons = @(); target_bytes = if ($targetEffective) { [long]$targetEffective } else { $null }
-        target_status = 'not-requested'
-        target_met = $null; attempt_count = 0; stop_reason = $null; ocr_status = if ($ItemEnableOcr) { 'pending' } else { 'disabled' }
+        target_status = if ($targetEffective) { 'not-met' } else { 'not-requested' }
+        target_met = if ($targetEffective) { $false } else { $null }; attempt_count = 0; stop_reason = $null; ocr_status = if ($ItemEnableOcr) { 'pending' } else { 'disabled' }
         policy_reason = $null; output_path = $null
     }
     $originalSize = [long]$Pdf.Length
 
     try { $metrics = Get-PdfMetrics -PdfPath $Pdf.FullName -PdfInfoExe ([string](Get-ResultProperty $Tools 'pdfinfo')) -PdfImagesExe ([string](Get-ResultProperty $Tools 'pdfimages')) }
     catch {
-        $result.fail_reason = 'analyze-exception'; $result.tool = 'analyze'; $result.warnings = @($_.Exception.Message); return [pscustomobject]$result
+        $result.fail_reason = 'analyze-exception'; $result.tool = 'analyze'; $result.warnings = @($_.Exception.Message); $result.analysis = New-FailedPdfAnalysis $result; return [pscustomobject]$result
     }
-    if ($metrics.error) { $result.fail_reason = $metrics.error; $result.tool = $metrics.tool; return [pscustomobject]$result }
+    if ($metrics.error) { $result.fail_reason = $metrics.error; $result.tool = $metrics.tool; $result.analysis = New-FailedPdfAnalysis $result; return [pscustomobject]$result }
 
     $qpdfPath = [string](Get-ResultProperty $Tools 'qpdf')
     $pdfinfoPath = [string](Get-ResultProperty $Tools 'pdfinfo')
@@ -185,7 +199,7 @@ function Invoke-CompressOne {
     $preflightStructure = $null; $preflightFeatures = $null
     if ($useVerification -and -not [string]::IsNullOrWhiteSpace($pdfinfoPath) -and (Test-Path -LiteralPath $pdfinfoPath)) {
         $preflightStructure = Get-PdfStructureSnapshot -PdfPath $Pdf.FullName -PdfInfoExe $pdfinfoPath -QpdfExe $qpdfPath -PageCount ([int]$metrics.pageCount)
-        $preflightFeatures = Get-PdfFeatures -PdfPath $Pdf.FullName -QpdfExe $qpdfPath -PdfSigExe ([string](Get-ResultProperty $Tools 'pdfsig')) -PdfDetachExe ([string](Get-ResultProperty $Tools 'pdfdetach'))
+        $preflightFeatures = Get-CompressionPdfFeatures -PdfPath $Pdf.FullName -Tools $Tools
         $result.features = $preflightFeatures.features
         $result.verification_status = if ($preflightStructure.status -eq 'verified') { 'verified' } else { 'indeterminate' }
     }
@@ -207,6 +221,9 @@ function Invoke-CompressOne {
             $result.verification_status = $decision.verification_status
             $result.verification_reasons = @($decision.reasons)
             $result.warnings = @($decision.warnings)
+        }
+        if ($decision -and $preflightStructure -and $preflightStructure.status -ne 'verified') {
+            $result.verification_status = Select-StrongerVerification $result.verification_status $preflightStructure.status
         }
         $result.status = 'skip'
         $result.fail_reason = 'preflight-only'
@@ -294,6 +311,7 @@ function Invoke-CompressOne {
                 $result.verification_reasons = @($decision.reasons)
                 $result.warnings = @($decision.warnings)
                 if ($decision.action -in @('skip','confirm','unavailable')) {
+                    if ($validCandidates.Count -gt 0) { break }
                     $result.status = 'skip'; $result.fail_reason = 'safety-skip'; $result.stop_reason = 'safety-skip'; return [pscustomobject]$result
                 }
             } elseif ($safetyEffective -eq 'Safe' -and $useVerification -eq $false -and $cap) {
@@ -325,15 +343,16 @@ function Invoke-CompressOne {
             if (-not $invRes.success) { $lastErr = @{ tool = $invRes.tool; reason = 'tool-crashed'; rc = $invRes.exitCode }; continue }
             if (-not (Test-Path -LiteralPath $tmpOut -PathType Leaf)) { $lastErr = @{ tool = $stratTool; reason = 'output-missing' }; continue }
             $newSize = [long](Get-Item -LiteralPath $tmpOut).Length
+            if ($newSize -le 0) { $lastErr = @{ tool = $stratTool; reason = 'output-empty' }; continue }
             if ($newSize -ge $originalSize) { $lastErr = @{ tool = $invRes.tool; reason = 'output-too-large'; rc = 0 }; continue }
 
             $validation = $null
             if ($useVerification) {
                 $afterStructure = Get-PdfStructureSnapshot -PdfPath $tmpOut -PdfInfoExe $pdfinfoPath -QpdfExe $qpdfPath -PageCount ([int]$metrics.pageCount)
-                $afterFeatures = Get-PdfFeatures -PdfPath $tmpOut -QpdfExe $qpdfPath -PdfSigExe ([string](Get-ResultProperty $Tools 'pdfsig')) -PdfDetachExe ([string](Get-ResultProperty $Tools 'pdfdetach'))
+                $afterFeatures = Get-CompressionPdfFeatures -PdfPath $tmpOut -Tools $Tools
                 $validation = Validate-CompressedPdf -InputPdf $Pdf.FullName -CandidatePdf $tmpOut -QpdfExe $qpdfPath -PdfInfoExe $pdfinfoPath -BeforeStructure $preflightStructure -AfterStructure $afterStructure -BeforeFeatures $preflightFeatures -AfterFeatures $afterFeatures -SafetyMode $safetyEffective -StructureBoxTolerance $structureBoxTolerance
-                $result.verification_status = $validation.status
-                $result.verification_reasons = @($validation.reasons)
+                $result.verification_status = Select-StrongerVerification $result.verification_status $validation.status
+                $result.verification_reasons = @($result.verification_reasons) + @($validation.reasons)
                 if (-not $validation.accepted) { $lastErr = @{ tool = 'validation'; reason = 'validation-rejected' }; continue }
             }
             $candidatePath = $tmpOut
@@ -341,7 +360,7 @@ function Invoke-CompressOne {
                 $candidatePath = Join-Path $work ("candidate-{0}.pdf" -f $attemptIndex)
                 Copy-Item -LiteralPath $tmpOut -Destination $candidatePath -Force
             }
-            $validCandidates += [pscustomobject]@{ valid = $true; bytes = $newSize; quality_rank = $attemptIndex; strategy_id = [string]$sid; path = $candidatePath; validation = $validation; tool = $invRes.tool }
+            $validCandidates += [pscustomobject]@{ valid = $true; bytes = $newSize; quality_rank = $attemptIndex; strategy_id = [string]$sid; path = $candidatePath; validation = $validation; verification_status = $result.verification_status; verification_reasons = @($result.verification_reasons); warnings = @($result.warnings); policy_reason = $result.policy_reason; structure_box_tolerance = $structureBoxTolerance; tool = $invRes.tool }
             if (-not $targetEffective) { break }
         }
 
@@ -355,9 +374,6 @@ function Invoke-CompressOne {
                 return [pscustomobject]$result
             }
             $targetResult = Select-BestTargetCandidate -Candidates $validCandidates -TargetBytes ([long]$targetEffective) -OriginalBytes $originalSize -MaxAttempts 7
-            $result.target_status = $targetResult.target_status
-            $result.target_met = $targetResult.target_met
-            $result.stop_reason = $targetResult.stop_reason
             if ($targetResult.selected) { $chosen = $targetResult.selected; $tmpOut = $chosen.path; $result.strategy_id = $chosen.strategy_id; $result.tool = $chosen.tool; $result.compressed = [long]$chosen.bytes }
             else { $result.fail_reason = 'no-valid-candidate'; return [pscustomobject]$result }
         } elseif ($validCandidates.Count -gt 0) {
@@ -368,26 +384,80 @@ function Invoke-CompressOne {
             $result.status = 'fail'; $result.fail_reason = if ($lastErr) { $lastErr.reason } else { 'unknown' }; $result.tool = if ($lastErr) { $lastErr.tool } else { 'compression' }; return [pscustomobject]$result
         }
 
+        $result.verification_status = $chosen.verification_status
+        $result.verification_reasons = @($chosen.verification_reasons)
+        $result.warnings = @($chosen.warnings)
+        $result.policy_reason = $chosen.policy_reason
         if ($ItemEnableOcr) {
+            $ocrDecision = $null
+            if ($preflightFeatures) {
+                $ocrDecision = Get-SafetyDecision -Features $preflightFeatures -SafetyMode $safetyEffective -StrategyId 'ocr' -AllowSignedPdf:$allowSigned -AllowReducedVerification:$ItemAllowReducedVerification
+                if (!$ocrDecision.allowed) {
+                    $result.status = 'skip'; $result.fail_reason = 'safety-skip'; $result.stop_reason = 'safety-skip'
+                    $result.ocr_status = 'skipped'; $result.policy_reason = $ocrDecision.policy_reason
+                    $result.verification_status = $ocrDecision.verification_status
+                    $result.verification_reasons = @($ocrDecision.reasons)
+                    $result.warnings = @($ocrDecision.warnings)
+                    return [pscustomobject]$result
+                }
+            }
             $ocrCaps = Get-OcrCapabilities -Capabilities $cap
             $ocrTemp = Join-Path $work 'ocr.pdf'
             $ocrRun = Invoke-OcrProvider -OcrCapabilities $ocrCaps -InputPdf $tmpOut -OutputPdf $ocrTemp -Languages $ItemOcrLanguages -Mode 'skip'
-            if (-not $ocrRun.success) { $result.ocr_status = if ($ocrRun.status -eq 'unavailable') { 'skipped' } else { 'fail' }; $result.fail_reason = 'ocr-unavailable'; $result.stop_reason = 'ocr-unavailable'; return [pscustomobject]$result }
+            if (!$ocrRun.success) {
+                $result.ocr_status = if ($ocrRun.status -eq 'unavailable') { 'skipped' } else { 'fail' }
+                $result.fail_reason = 'ocr-unavailable'; $result.stop_reason = 'ocr-unavailable'
+                $result.warnings += @(Get-ResultProperty $ocrRun 'reason' 'ocr-provider-failed')
+                return [pscustomobject]$result
+            }
+            if (!(Test-Path -LiteralPath $ocrTemp -PathType Leaf) -or (Get-Item -LiteralPath $ocrTemp).Length -le 0) {
+                $result.ocr_status = 'fail'; $result.fail_reason = 'validation-rejected'
+                $result.verification_status = 'rejected'; $result.verification_reasons = @('ocr-output-empty-or-missing')
+                return [pscustomobject]$result
+            }
+            $ocrValidation = Validate-CompressedPdf -InputPdf $Pdf.FullName -CandidatePdf $ocrTemp -QpdfExe $qpdfPath -PdfInfoExe $pdfinfoPath -BeforeStructure $preflightStructure -AfterStructure (Get-PdfStructureSnapshot -PdfPath $ocrTemp -PdfInfoExe $pdfinfoPath -QpdfExe $qpdfPath -PageCount ([int]$metrics.pageCount)) -BeforeFeatures $preflightFeatures -AfterFeatures (Get-CompressionPdfFeatures -PdfPath $ocrTemp -Tools $Tools) -SafetyMode $safetyEffective -StructureBoxTolerance $chosen.structure_box_tolerance
+            $result.verification_status = $ocrValidation.status
+            $result.verification_reasons = @($ocrValidation.reasons)
+            if ($ocrDecision) {
+                $result.verification_status = Select-StrongerVerification $result.verification_status $ocrDecision.verification_status
+                $result.verification_reasons += @($ocrDecision.reasons)
+                $result.warnings += @($ocrDecision.warnings)
+            }
+            if (!$ocrValidation.accepted) {
+                $result.ocr_status = 'fail'; $result.fail_reason = 'validation-rejected'
+                return [pscustomobject]$result
+            }
             $result.ocr_status = 'applied'
-            $ocrValidation = Validate-CompressedPdf -InputPdf $Pdf.FullName -CandidatePdf $ocrTemp -QpdfExe $qpdfPath -PdfInfoExe $pdfinfoPath -BeforeStructure $preflightStructure -AfterStructure (Get-PdfStructureSnapshot -PdfPath $ocrTemp -PdfInfoExe $pdfinfoPath -QpdfExe $qpdfPath -PageCount ([int]$metrics.pageCount)) -BeforeFeatures $preflightFeatures -AfterFeatures (Get-PdfFeatures -PdfPath $ocrTemp -QpdfExe $qpdfPath) -SafetyMode $safetyEffective
-            if (-not $ocrValidation.accepted) { $result.fail_reason = 'validation-rejected'; $result.verification_status = $ocrValidation.status; $result.verification_reasons = @($ocrValidation.reasons); return [pscustomobject]$result }
-            $tmpOut = $ocrTemp; $result.compressed = [long](Get-Item -LiteralPath $tmpOut).Length
+            $tmpOut = $ocrTemp
+            $result.compressed = [long](Get-Item -LiteralPath $tmpOut).Length
+        }
+
+        if ($result.compressed -ge $originalSize) {
+            if ($targetEffective) { $result.fail_reason = 'no-valid-candidate'; $result.stop_reason = 'target-no-valid-candidate' }
+            else { $result.status = 'skip'; $result.fail_reason = 'no-effect' }
+            return [pscustomobject]$result
         }
 
         # Formal output is touched only after candidate validation succeeded.
         if ($cancelEffective -and (Test-Path -LiteralPath $cancelEffective -PathType Leaf)) {
             $result.status = 'fail'; $result.fail_reason = 'aborted'; $result.stop_reason = 'aborted'; return [pscustomobject]$result
         }
-        Invoke-OutputTransaction -CandidatePath $tmpOut -OutputPath $outputPath -ReplaceExisting:$ItemForce
+        try { Invoke-OutputTransaction -CandidatePath $tmpOut -OutputPath $outputPath -ReplaceExisting:$ItemForce }
+        catch [PathGuardException] { throw }
+        catch {
+            if ($_.Exception.Message -like 'recovery-needed:*') { throw }
+            $result.fail_reason = 'output-write-failed'
+            $result.warnings += @($_.Exception.Message)
+            return [pscustomobject]$result
+        }
         $result.status = 'ok'
         if ($result.compressed -le 0) { $result.compressed = [long](Get-Item -LiteralPath $outputPath).Length }
         if ($originalSize -gt 0) { $result.ratio_pct = [int][math]::Round(($result.compressed - $originalSize) * 100.0 / $originalSize) }
-        if ($result.stop_reason -eq 'target-not-met') { $result.status = 'ok' }
+        if ($targetEffective) {
+            $result.target_met = $result.compressed -le $targetEffective
+            if ($result.target_met) { $result.target_status = 'met' }
+            else { $result.stop_reason = 'target-not-met' }
+        }
         return [pscustomobject]$result
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
@@ -456,11 +526,22 @@ try {
         if (-not (Test-Path -LiteralPath $InputPathFile -PathType Leaf)) { Write-Host "[ERROR] Input path file not found: $InputPathFile" -ForegroundColor Red; return 3 }
         $InputPath = (Get-Content -LiteralPath $InputPathFile -Raw -Encoding UTF8).TrimEnd("`r","`n")
     }
-    if ($InputManifest) {
-        $manifest = Read-InputManifest -Path $InputManifest -AllowRiskConsents:$AcceptManifestRiskConsents -WorkRoot $script:WorkRoot -ConsentNonce $RiskConsentNonce
-    } else {
-        if ([string]::IsNullOrWhiteSpace($InputPath)) { Write-Host '[ERROR] Input path is required.'; return 3 }
-        $manifest = New-InputManifestFromPath -InputPath $InputPath -Mode $Mode -SafetyMode $SafetyMode -TargetBytes $TargetBytes -EnableOcr:$EnableOcr -OcrLanguages $OcrLanguages -AllowSignedPdf:$AllowSignedPdf -AllowFullPageRaster:$AllowFullPageRaster
+    try {
+        if ($InputManifest) {
+            $manifest = Read-InputManifest -Path $InputManifest -AllowRiskConsents:$AcceptManifestRiskConsents -WorkRoot $script:WorkRoot -ConsentNonce $RiskConsentNonce
+        } else {
+            if ([string]::IsNullOrWhiteSpace($InputPath)) { Write-Host '[ERROR] Input path is required.'; return 3 }
+            $manifest = New-InputManifestFromPath -InputPath $InputPath -Mode $Mode -SafetyMode $SafetyMode -TargetBytes $TargetBytes -EnableOcr:$EnableOcr -OcrLanguages $OcrLanguages -AllowSignedPdf:$AllowSignedPdf -AllowFullPageRaster:$AllowFullPageRaster
+        }
+        foreach ($item in $manifest.items) {
+            $ocr = Get-ManifestItemSetting -Item $item -Defaults $manifest.defaults -Name 'ocr'
+            if (Get-ManifestPropertyValue -Object $ocr -Name 'enabled' -Default $false) {
+                $null = ConvertTo-OcrLanguageList -Languages @((Get-ManifestPropertyValue -Object $ocr -Name 'languages' -Default @()))
+            }
+        }
+    } catch {
+        Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+        return 3
     }
     if ($manifest.items.Count -eq 0) {
         Write-Host '[INFO] No PDFs found in input.'
@@ -503,42 +584,57 @@ try {
             return 1
         }
         $idx++
-        $file = Get-Item -LiteralPath $item.input_path -Force -ErrorAction Stop
-        if ($StatusJson) { Write-StatusJsonLine -Payload ([ordered]@{ event='file-start'; idx=$idx; file=$file.FullName }) }
-        $sourceRoot = if ($file.PSIsContainer) { $file.FullName } else { $file.DirectoryName }
-        $itemOutput = Get-OptionalProperty $item 'output_root'
-        $effectiveOutput = if ($itemOutput) { Assert-OutputPathLocal -TargetPath ([string]$itemOutput) } else { $script:ResolvedOutputRoot }
-        $effectiveOutside = ($effectiveOutput.TrimEnd('\').ToLowerInvariant() -ne $script:DefaultOutputRoot.TrimEnd('\').ToLowerInvariant())
-        $ctx = New-OutputPathContext -SourceRoot $sourceRoot -OutputRoot $effectiveOutput -UseOutsideOutputRoot $effectiveOutside
-        # Keep the collision map at run scope while keeping source-root and
-        # output policy item-scoped. This prevents two input roots from
-        # overwriting the same explicit OutputRoot leaf under -Force.
-        $ctx.seen_map = $runSeenMap
         $itemMode = [string](Get-ManifestItemSetting -Item $item -Defaults $manifest.defaults -Name 'mode')
         $itemSafety = [string](Get-ManifestItemSetting -Item $item -Defaults $manifest.defaults -Name 'safety_mode')
         $itemTarget = Get-ManifestItemSetting -Item $item -Defaults $manifest.defaults -Name 'target_bytes'
         $itemOcr = Get-ManifestItemSetting -Item $item -Defaults $manifest.defaults -Name 'ocr'
         $itemOcrEnabled = [bool](Get-ManifestPropertyValue -Object $itemOcr -Name 'enabled' $false)
         $itemOcrLanguages = @((Get-ManifestPropertyValue -Object $itemOcr -Name 'languages' @()))
-        # Legacy single-item call shape: Invoke-CompressOne -Pdf $f -Tools $tools -Strategies $script:Strategies
-        $f = $file
-        $res = Invoke-CompressOne -Pdf $f -Tools $tools -Strategies $script:Strategies -Item $item -OutputContext $ctx -Capabilities $tools.capabilities -ItemMode $itemMode -ItemSafetyMode $itemSafety -ItemTargetBytes $itemTarget -ItemEnableOcr $itemOcrEnabled -ItemOcrLanguages $itemOcrLanguages -ItemAllowSignedPdf:([bool]$item.allow_signed_pdf) -ItemAllowFullPageRaster:([bool]$item.allow_full_page_raster) -ItemAllowReducedVerification:$AllowReducedVerification -ItemForce:$Force -ItemPreflightOnly:$PreflightOnly
-        $runSeenMap = $ctx.seen_map
+        $inputPath = [string]$item.input_path
+        $inputError = Get-OptionalProperty $item 'input_error'
+        $file = $null
+        if (!$inputError) {
+            try { $file = (Assert-InputPathReadable -InputPath $inputPath).item }
+            catch [PdfInputIOException] { $inputError = $_.Exception.Message }
+        }
+        if ($StatusJson) { Write-StatusJsonLine -Payload ([ordered]@{ event='file-start'; idx=$idx; file=$inputPath; item_id=$item.item_id }) }
+        $itemOutput = Get-OptionalProperty $item 'output_root'
+        $effectiveOutput = if ($itemOutput) { Assert-OutputPathLocal -TargetPath ([string]$itemOutput) } else { $script:ResolvedOutputRoot }
+        if ($inputError) {
+            $res = [pscustomobject]@{
+                item_id=$item.item_id; file=$inputPath; status='fail'; original=0L; compressed=0L; ratio_pct=0
+                strategy_id=$null; tool='input'; fail_reason='input-io'; warnings=@($inputError)
+                verification_status='not-run'; verification_reasons=@(); stop_reason=$null; output_path=$null
+                target_status=if ($itemTarget) { 'not-met' } else { 'not-requested' }
+                target_met=if ($itemTarget) { $false } else { $null }
+                target_bytes=$itemTarget; ocr_status=if ($itemOcrEnabled) { 'pending' } else { 'disabled' }; policy_reason=$null
+            }
+        } else {
+            $effectiveOutside = $effectiveOutput -ine $script:DefaultOutputRoot
+            $ctx = New-OutputPathContext -SourceRoot $file.DirectoryName -OutputRoot $effectiveOutput -UseOutsideOutputRoot $effectiveOutside
+            $ctx.seen_map = $runSeenMap
+            # Legacy single-item call shape: Invoke-CompressOne -Pdf $f -Tools $tools -Strategies $script:Strategies
+            $f = $file
+            $res = Invoke-CompressOne -Pdf $f -Tools $tools -Strategies $script:Strategies -Item $item -OutputContext $ctx -Capabilities $tools.capabilities -ItemMode $itemMode -ItemSafetyMode $itemSafety -ItemTargetBytes $itemTarget -ItemEnableOcr $itemOcrEnabled -ItemOcrLanguages $itemOcrLanguages -ItemAllowSignedPdf:([bool]$item.allow_signed_pdf) -ItemAllowFullPageRaster:([bool]$item.allow_full_page_raster) -ItemAllowReducedVerification:$AllowReducedVerification -ItemForce:$Force -ItemPreflightOnly:$PreflightOnly
+            $runSeenMap = $ctx.seen_map
+        }
         if ($PreflightOnly) {
+            if ($res.status -eq 'fail') { $failN++ }
             if ($StatusJson) {
-                $analysis = Get-ResultProperty $res 'analysis' ([ordered]@{})
-                Write-StatusJsonLine -Payload ([ordered]@{ event='analysis'; file=$file.FullName; item_id=$res.item_id; reason=if ($analysis.policy_reason) { [string]$analysis.policy_reason } else { 'preflight' }; status=$analysis.status; page_count=$analysis.page_count; image_ratio=$analysis.image_ratio; avg_dpi=$analysis.avg_dpi; has_images=$analysis.has_images; selection_reason=$analysis.selection_reason; strategy_id=$analysis.strategy_id; verification_status=$analysis.verification_status; verification_reasons=@($analysis.verification_reasons); safety_action=$analysis.safety_action; policy_reason=$analysis.policy_reason; features=$analysis.features; warnings=@($analysis.warnings) })
+                $analysis = Get-ResultProperty $res 'analysis'
+                if (!$analysis) { $analysis = New-FailedPdfAnalysis $res }
+                Write-StatusJsonLine -Payload ([ordered]@{ event='analysis'; file=$inputPath; item_id=$res.item_id; reason=if ($analysis.policy_reason) { [string]$analysis.policy_reason } else { 'preflight' }; status=$analysis.status; page_count=$analysis.page_count; image_ratio=$analysis.image_ratio; avg_dpi=$analysis.avg_dpi; has_images=$analysis.has_images; selection_reason=$analysis.selection_reason; strategy_id=$analysis.strategy_id; verification_status=$analysis.verification_status; verification_reasons=@($analysis.verification_reasons); safety_action=$analysis.safety_action; policy_reason=$analysis.policy_reason; features=$analysis.features; warnings=@($analysis.warnings) })
             }
             continue
         }
-        if ($StatusJson) { Write-StatusJsonLine -Payload ([ordered]@{ event='verification'; file=$file.FullName; item_id=$res.item_id; status=$res.verification_status; reasons=@($res.verification_reasons) }) }
+        if ($StatusJson) { Write-StatusJsonLine -Payload ([ordered]@{ event='verification'; file=$inputPath; item_id=$res.item_id; status=$res.verification_status; reasons=@($res.verification_reasons) }) }
         Write-ResultLine -Res $res -Jsonl $LogPath -Index $idx
         switch ($res.status) {
             'ok' { $okN++ }
             'skip' { $skipN++; if ($res.fail_reason -eq 'exists') { $existsN++ } }
             'fail' { $failN++ }
         }
-        if ($res.stop_reason) {
+        if ($res.stop_reason -in @('safety-skip','target-not-met')) {
             $actionN++
             $reasonKey = [string]$res.stop_reason
             if (-not $stopReasons.ContainsKey($reasonKey)) { $stopReasons[$reasonKey] = 0 }
@@ -546,7 +642,8 @@ try {
         }
     }
     if ($PreflightOnly) {
-        if ($StatusJson) { Write-StatusJsonLine -Payload ([ordered]@{ event='summary'; total=$manifest.items.Count; analyzed=$manifest.items.Count; preflight_only=$true }) }
+        if ($StatusJson) { Write-StatusJsonLine -Payload ([ordered]@{ event='summary'; total=$manifest.items.Count; analyzed=$manifest.items.Count; failed=$failN; preflight_only=$true }) }
+        if ($failN) { return 1 }
         return 0
     }
     $total=$okN+$skipN+$failN; $skipPct=if($total -gt 0){[int][math]::Round($skipN*100.0/$total)}else{0}

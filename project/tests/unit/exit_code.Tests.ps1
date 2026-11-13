@@ -4,7 +4,7 @@ BeforeAll {
 }
 
 Describe 'compress.ps1 exit code policy (P1-2)' {
-    It 'returns exit 3 for a nonexistent input path' {
+    It 'returns exit 1 for a nonexistent PDF' {
         $missingPath = Join-Path $TestDrive 'missing.pdf'
         $outputRoot = Join-Path $TestDrive 'output'
         $pwshExe = (Get-Process -Id $PID).Path
@@ -13,8 +13,8 @@ Describe 'compress.ps1 exit code policy (P1-2)' {
             -InputPath $missingPath -OutputRoot $outputRoot 2>&1 | Out-String
         $childExitCode = $LASTEXITCODE
 
-        $childExitCode | Should -Be 3
-        $childOutput | Should -Match 'Input path not found'
+        $childExitCode | Should -Be 1
+        $childOutput | Should -Match 'input-io'
     }
 
     It 'counts existsN by inspecting fail_reason on skip results' {

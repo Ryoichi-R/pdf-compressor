@@ -60,7 +60,7 @@ Describe 'Tier 2 safety fixture matrix contract' -Tag 'E2E','ExternalTool' {
 
         $check = Invoke-QpdfCheck -QpdfExe $qpdf -PdfPath $path
         $check.status | Should -Be 'clean'
-        $features = Get-PdfFeatures -PdfPath $path -QpdfExe $qpdf
+        $features = Get-PdfFeatures -PdfPath $path -QpdfExe $qpdf -PdfInfoExe $pdfinfo
         $features.features.digital_signature.state | Should -Be 'present'
 
         $defaultDecision = Get-SafetyDecision -Features $features -SafetyMode Safe -StrategyId 'qpdf-lossless'
@@ -71,6 +71,16 @@ Describe 'Tier 2 safety fixture matrix contract' -Tag 'E2E','ExternalTool' {
         $approvedDecision.action | Should -Be 'continue'
         $approvedDecision.verification_status | Should -Be 'warning'
         $approvedDecision.warnings | Should -Contain 'signed-pdf-explicitly-allowed-signature-not-preserved'
+    }
+
+    It 'detects the PDF/A declaration from a real Metadata stream' {
+        $path = Join-Path $TestDrive 'xmp-pdfa.pdf'
+        $xml = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:id="http://www.aiim.org/pdfa/ns/id/" id:part="2" id:conformance="B"/></rdf:RDF></x:xmpmeta>'
+        New-SyntheticPdf -OutputPath $path -XmpMetadata $xml | Out-Null
+        $features = Get-PdfFeatures -PdfPath $path -QpdfExe $qpdf -PdfInfoExe $pdfinfo
+        $features.features.pdfa.state | Should -Be 'present'
+        $features.features.pdfa.conformance_status | Should -Be 'not-run'
+        (Get-SafetyDecision -Features $features -StrategyId gs-light-regenerate -SafetyMode Safe).action | Should -Be 'skip'
     }
 
     It 'detects mixed page rotations in one pdfinfo invocation' {
@@ -106,7 +116,7 @@ Describe 'Tier 2 safety fixture matrix contract' -Tag 'E2E','ExternalTool' {
         }
         $path = Join-Path $TestDrive 'generated-interactive.pdf'
         New-SyntheticPdf -OutputPath $path -IncludeAcroForm -IncludeAttachmentsOutlinesLinks | Out-Null
-        $features = Get-PdfFeatures -PdfPath $path -QpdfExe $qpdf
+        $features = Get-PdfFeatures -PdfPath $path -QpdfExe $qpdf -PdfInfoExe $pdfinfo
         $features.features.acroform.state | Should -Be 'present'
         $features.features.attachments.state | Should -Be 'present'
         $features.features.outlines.state | Should -Be 'present'
@@ -162,7 +172,7 @@ Describe 'Tier 2 safety fixture matrix contract' -Tag 'E2E','ExternalTool' {
         New-SyntheticPdf -OutputPath $plain | Out-Null
         & $qpdf '--encrypt' '--user-password=fixture-user' '--owner-password=fixture-owner' '--bits=256' '--' $plain $encrypted
         $LASTEXITCODE | Should -Be 0
-        $features = Get-PdfFeatures -PdfPath $encrypted -QpdfExe $qpdf
+        $features = Get-PdfFeatures -PdfPath $encrypted -QpdfExe $qpdf -PdfInfoExe $pdfinfo
         $features.features.encrypted.state | Should -Be 'present'
         $features.warnings | Should -Contain 'encrypted-input'
     }
@@ -214,8 +224,8 @@ Describe 'Tier 2 safety fixture matrix contract' -Tag 'E2E','ExternalTool' {
         & $qpdf '--object-streams=generate' '--' $optimizedOnce $optimizedInput
         $LASTEXITCODE | Should -Be 0
 
-        $outputRoot = Join-Path $projectRoot ("_work\e2e-no-effect-{0}" -f [Guid]::NewGuid().ToString('N'))
-        $logPath = Join-Path $outputRoot 'generated-no-effect.jsonl'
+        $outputRoot = Join-Path $TestDrive 'out-no-effect'
+        $logPath = Join-Path (Join-Path $projectRoot '_work') ('generated-no-effect-' + [guid]::NewGuid().ToString('N') + '.jsonl')
         try {
             $pwshExe = (Get-Process -Id $PID).Path
             $statusOutput = & $pwshExe -NoProfile -File (Join-Path $internalRoot 'compress.ps1') `
@@ -228,9 +238,10 @@ Describe 'Tier 2 safety fixture matrix contract' -Tag 'E2E','ExternalTool' {
             $record.status | Should -Be 'skip'
             $record.fail_reason | Should -Be 'no-effect'
             [long]$record.compressed | Should -Be ([long]$record.original)
-            @(Get-ChildItem -LiteralPath $outputRoot -Filter '*.pdf' -File -ErrorAction SilentlyContinue).Count | Should -Be 0
+            @(Get-ChildItem -LiteralPath $outputRoot -Recurse -Filter '*.pdf' -File -ErrorAction SilentlyContinue).Count | Should -Be 0
             $statusOutput | Should -Match 'no-effect'
         } finally {
+            if (Test-Path -LiteralPath $logPath -PathType Leaf) { Remove-Item -LiteralPath $logPath -Force }
             if (Test-Path -LiteralPath $outputRoot -PathType Container) {
                 Remove-Item -LiteralPath $outputRoot -Recurse -Force
             }
@@ -244,8 +255,8 @@ Describe 'Tier 2 safety fixture matrix contract' -Tag 'E2E','ExternalTool' {
         }
         $input = Join-Path $TestDrive 'generated-fractional-a4.pdf'
         New-SyntheticPdf -OutputPath $input -MediaBox @(0, 0, 595.32, 841.92) -TargetBytes 2MB | Out-Null
-        $outputRoot = Join-Path $projectRoot ("_work\e2e-fractional-a4-{0}" -f [Guid]::NewGuid().ToString('N'))
-        $logPath = Join-Path $outputRoot 'fractional-a4.jsonl'
+        $outputRoot = Join-Path $TestDrive 'out-fractional-a4'
+        $logPath = Join-Path (Join-Path $projectRoot '_work') ('fractional-a4-' + [guid]::NewGuid().ToString('N') + '.jsonl')
         try {
             $pwshExe = (Get-Process -Id $PID).Path
             & $pwshExe -NoProfile -File (Join-Path $internalRoot 'compress.ps1') `
@@ -258,8 +269,9 @@ Describe 'Tier 2 safety fixture matrix contract' -Tag 'E2E','ExternalTool' {
             $record.verification_status | Should -Be 'verified'
             @($record.verification_reasons).Count | Should -Be 0
             $record.strategy_id | Should -Be 'gs-raster-low-quality'
-            Test-Path -LiteralPath (Join-Path $outputRoot 'generated-fractional-a4.compressed.pdf') | Should -BeTrue
+            @(Get-ChildItem -LiteralPath $outputRoot -Recurse -File -Filter 'generated-fractional-a4.compressed.pdf').Count | Should -Be 1
         } finally {
+            if (Test-Path -LiteralPath $logPath -PathType Leaf) { Remove-Item -LiteralPath $logPath -Force }
             if (Test-Path -LiteralPath $outputRoot -PathType Container) {
                 Remove-Item -LiteralPath $outputRoot -Recurse -Force
             }

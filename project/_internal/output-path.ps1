@@ -54,21 +54,6 @@ function Get-OutputOriginId {
     return "drive-$($root.Substring(0,1).ToLowerInvariant())-$(Get-OutputHash12 -Text $root.ToLowerInvariant())"
 }
 
-function Get-OutputRelativeDirectory {
-    param(
-        [Parameter(Mandatory)][System.IO.FileInfo]$File,
-        [Parameter()][string]$SourceRoot
-    )
-    if ([string]::IsNullOrWhiteSpace($SourceRoot) -or [string]::IsNullOrWhiteSpace($File.DirectoryName)) { return '' }
-    $root = [System.IO.Path]::GetFullPath($SourceRoot).TrimEnd('\')
-    $dir = [System.IO.Path]::GetFullPath($File.DirectoryName).TrimEnd('\')
-    if ($dir.Equals($root, [StringComparison]::OrdinalIgnoreCase)) { return '' }
-    if ($dir.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        return $dir.Substring($root.Length + 1)
-    }
-    return ''
-}
-
 function New-OutputPathContext {
     param(
         [Parameter(Mandatory)][string]$SourceRoot,
@@ -90,43 +75,38 @@ function Resolve-OutputPath {
         [Parameter(Mandatory)][object]$Context,
         [Parameter(Mandatory)][ref]$SeenMap
     )
-    $stem = ConvertTo-OutputSafeSegment -Segment ([System.IO.Path]::GetFileNameWithoutExtension($Pdf.Name))
-    $segments = @()
-    if ([bool]$Context.use_outside_output_root) {
-        $relative = Get-OutputRelativeDirectory -File $Pdf -SourceRoot ([string]$Context.source_root)
-        if ($relative) {
-            $segments += @($relative.Split([char[]]'\/',[System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object {
-                ConvertTo-OutputSafeSegment -Segment $_
-            })
-        }
-    } else {
-        $segments += Get-OutputOriginId -File $Pdf
-        $parent = $Pdf.DirectoryName
-        if ($parent) {
-            $root = [System.IO.Path]::GetPathRoot($parent)
-            $relative = if ($root -and $parent.Length -gt $root.Length) { $parent.Substring($root.Length) } else { '' }
-            if ($relative) {
-                $segments += @($relative.Split([char[]]'\/',[System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object {
-                    ConvertTo-OutputSafeSegment -Segment $_
-                })
-            }
-        }
+    $originalStem = [IO.Path]::GetFileNameWithoutExtension($Pdf.Name)
+    $stem = ConvertTo-OutputSafeSegment -Segment $originalStem
+    $identity = $Pdf.FullName.ToLowerInvariant()
+    $changed = $stem -cne $originalStem
+    $segments = @(Get-OutputOriginId -File $Pdf)
+    $root = [IO.Path]::GetPathRoot($Pdf.FullName)
+    $relative = $Pdf.DirectoryName.Substring($root.TrimEnd('\').Length)
+    foreach ($segment in $relative.Split([char[]]'\/', [StringSplitOptions]::RemoveEmptyEntries)) {
+        $safe = ConvertTo-OutputSafeSegment -Segment $segment
+        $changed = $changed -or $safe -cne $segment
+        $segments += $safe
     }
 
+    # Reserve the generated suffix for transformed names so an existing stem
+    # cannot alias a transformed path even when processed in a separate run.
+    if ($changed -or $stem -match '~[0-9a-f]{12}$') {
+        $stem += "~$(Get-OutputHash12 -Text $identity)"
+    }
     $leaf = "$stem.compressed.pdf"
     $relativePath = ($segments + $leaf) -join '\'
-    $key = $relativePath.ToLowerInvariant()
-    $identity = $Pdf.FullName.ToLowerInvariant()
+    $target = [IO.Path]::GetFullPath((Join-Path ([string]$Context.output_root) $relativePath))
+    # The journal's temporary file is the longest transaction path.
+    $transactionSuffixLength = '.pdfcomp-transaction.json.tmp.'.Length + 32
+    if ($target.Length -ge 260 -or $target.Length + $transactionSuffixLength -ge 32767 -or $leaf.Length + $transactionSuffixLength -gt 255) {
+        throw [PathGuardException]::new("output-guard: output transaction path is too long '$target'.")
+    }
     $map = $SeenMap.Value
     if ($null -eq $map) { $map = @{}; $SeenMap.Value = $map }
-    if ($map.ContainsKey($key) -and $map[$key] -ne $identity) {
-        $leaf = "$stem~$(Get-OutputHash12 -Text $identity).compressed.pdf"
-        $relativePath = ($segments + $leaf) -join '\'
-        $key = $relativePath.ToLowerInvariant()
+    if ($map.ContainsKey($relativePath) -and $map[$relativePath] -ne $identity) {
+        throw [PathGuardException]::new("output-guard: different inputs resolve to '$target'.")
     }
-    if (-not $map.ContainsKey($key)) { $map[$key] = $identity }
-
-    $target = [System.IO.Path]::GetFullPath((Join-Path ([string]$Context.output_root) $relativePath))
+    $map[$relativePath] = $identity
     if ([bool]$Context.use_outside_output_root) {
         Assert-OutputPathLocal -TargetPath $target | Out-Null
     } else {

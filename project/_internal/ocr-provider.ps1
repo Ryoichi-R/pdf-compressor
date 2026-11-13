@@ -13,20 +13,22 @@ $ErrorActionPreference = 'Stop'
 function Get-OcrCapabilities {
     [CmdletBinding()]
     param([object]$Capabilities)
-    $entry = $null
-    if ($Capabilities -and $Capabilities.entries.PSObject.Properties['ocrmypdf']) { $entry = $Capabilities.entries.ocrmypdf }
+    $entry = if ($Capabilities) { Get-ToolCapability -Capabilities $Capabilities -Capability 'ocrmypdf' } else { $null }
     if (-not $entry -or -not $entry.found) {
         return [pscustomobject]@{ provider = 'ocrmypdf'; path = $null; found = $false; version = $null; available_languages = @(); can_rotate = $false; can_deskew = $false; supported = $false; reason = 'ocr-provider-not-found' }
     }
     $langs = @()
     try {
-        $tesseract = if ($Capabilities.entries.PSObject.Properties['tesseract']) { $Capabilities.entries.tesseract } else { $null }
-        if ($tesseract -and $tesseract.found) {
-            $lines = @(& $tesseract.path '--list-langs' 2>&1)
+        $tesseract = Get-ToolCapability -Capabilities $Capabilities -Capability 'tesseract'
+        if (!$tesseract -or !$tesseract.found) {
+            return [pscustomobject]@{ provider = 'ocrmypdf'; path = $entry.path; found = $true; version = $entry.version; available_languages = @(); can_rotate = $false; can_deskew = $false; supported = $false; reason = 'ocr-tesseract-not-found' }
+        }
+        $lines = @(& $tesseract.path '--list-langs' 2>&1)
+        if ($LASTEXITCODE -eq 0) {
             $langs = @($lines | ForEach-Object { [string]$_ } | Where-Object { $_ -and $_ -notmatch 'Available languages' -and $_ -notmatch '^List' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         }
     } catch { $langs = @() }
-    return [pscustomobject]@{ provider = 'ocrmypdf'; path = $entry.path; found = $true; version = $entry.version; available_languages = @($langs); can_rotate = $true; can_deskew = $true; supported = $true; reason = 'available' }
+    return [pscustomobject]@{ provider = 'ocrmypdf'; path = $entry.path; found = $true; version = $entry.version; available_languages = @($langs); can_rotate = $true; can_deskew = $true; supported = ($langs.Count -gt 0); reason = if ($langs.Count) { 'available' } else { 'ocr-languages-unavailable' } }
 }
 
 function ConvertTo-OcrLanguageList {
@@ -41,7 +43,7 @@ function ConvertTo-OcrLanguageList {
 function Test-OcrRequest {
     param([Parameter(Mandatory)][object]$OcrCapabilities,[Parameter(Mandatory)][string[]]$Languages)
     $normalized = ConvertTo-OcrLanguageList -Languages $Languages
-    if (-not $OcrCapabilities.supported) { return [pscustomobject]@{ allowed = $false; reason = 'ocr-provider-not-found'; languages = $normalized } }
+    if (-not $OcrCapabilities.supported) { return [pscustomobject]@{ allowed = $false; reason = $OcrCapabilities.reason; languages = $normalized } }
     $missing = @($normalized | Where-Object { $OcrCapabilities.available_languages.Count -gt 0 -and $OcrCapabilities.available_languages -notcontains $_ })
     if ($missing.Count -gt 0) { return [pscustomobject]@{ allowed = $false; reason = "ocr-language-unavailable:$($missing -join ',')"; languages = $normalized } }
     return [pscustomobject]@{ allowed = $true; reason = 'available'; languages = $normalized }
@@ -70,6 +72,6 @@ function Invoke-OcrProvider {
     try {
         $out = @(& $OcrCapabilities.path @args 2>&1)
         $rc = [int]$LASTEXITCODE
-        return [pscustomobject]@{ success = ($rc -eq 0 -and (Test-Path -LiteralPath $OutputPdf)); status = if ($rc -eq 0) { 'applied' } else { 'fail' }; reason = if ($rc -eq 0) { 'ok' } else { 'ocr-provider-failed' }; exit_code = $rc; output = (($out -join "`n") | ForEach-Object { if ($_.Length -gt 1024) { $_.Substring(0,1024) } else { $_ } }) }
+        return [pscustomobject]@{ success = ($rc -eq 0); status = if ($rc -eq 0) { 'applied' } else { 'fail' }; reason = if ($rc -eq 0) { 'ok' } else { 'ocr-provider-failed' }; exit_code = $rc; output = (($out -join "`n") | ForEach-Object { if ($_.Length -gt 1024) { $_.Substring(0,1024) } else { $_ } }) }
     } catch { return [pscustomobject]@{ success = $false; status = 'fail'; reason = 'ocr-provider-exception'; exit_code = $null; output = $_.Exception.Message } }
 }

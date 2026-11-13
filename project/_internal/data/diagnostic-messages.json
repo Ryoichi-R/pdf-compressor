@@ -1,6 +1,9 @@
 {
   "version": "1.0",
   "messages": {
+    "child-start-failed": "子プロセスを起動できませんでした。Run で再診断できます。",
+    "child-result-missing": "子プロセスから結果を受信できませんでした。Run で再診断できます。",
+    "input-io": "入力ファイルの取得または読み取りに失敗しました。",
     "high-image-ratio-and-dpi": "高解像度スキャンの可能性が高いため画像縮小を推奨",
     "image-ratio": "画像データの比率が高いため画像圧縮を検討",
     "avg-dpi": "画像DPI中央値 {value}",

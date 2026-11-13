@@ -54,6 +54,8 @@ $script:LogJsonl    = Join-Path (Join-Path $script:ToolRoot 'output') 'compress.
 . (Join-Path $script:ScriptDir 'jsonl-writer.ps1')
 . (Join-Path $script:ScriptDir 'gui-settings.ps1')
 . (Join-Path $script:ScriptDir 'gui-queue.ps1')
+. (Join-Path $PSScriptRoot 'path-guard.ps1')
+. (Join-Path $PSScriptRoot 'input-manifest.ps1')
 . (Join-Path $script:ScriptDir 'tool-resolver.ps1')
 . (Join-Path $script:ScriptDir 'tool-capabilities.ps1')
 . (Join-Path $script:ScriptDir 'diagnostic-messages.ps1')
@@ -586,11 +588,12 @@ function Remove-GuiSelectedQueueItems {
 
 function Update-SafetyConfirmationGate {
     $uncertain = @($script:Queue.items | Where-Object {
+        if ($_.state -ne 'ready') { return $false }
         $a = Get-GuiPropertyValue -Object $_ -Name 'analysis' -Default $null
         $v = Get-GuiPropertyValue -Object $a -Name 'verification_status' -Default 'not-run'
-        $v -in @('indeterminate','unavailable','warning')
+        (Get-GuiPropertyValue -Object $a -Name 'safety_action') -eq 'confirm' -or ($v -eq 'warning' -and !$chkConfirmSafety.Checked)
     }).Count -gt 0
-    $script:SafetyConfirmationPending = ($uncertain -and -not [bool]$chkConfirmSafety.Checked)
+    $script:SafetyConfirmationPending = $uncertain
 }
 
 function Add-GuiInputPaths {
@@ -598,20 +601,16 @@ function Add-GuiInputPaths {
     foreach ($rawPath in $Paths) {
         if ([string]::IsNullOrWhiteSpace($rawPath)) { continue }
         $path = $rawPath.Trim('"')
-        if (-not (Test-Path -LiteralPath $path)) { Write-LogUI "[WARN] 入力が存在しません: $path"; continue }
-        $item = Get-Item -LiteralPath $path -Force
-        $files = if ($item.PSIsContainer) {
-            @(Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Filter '*.pdf' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*.compressed.pdf' })
-        } else {
-            if ($item.Extension -ine '.pdf') { Write-LogUI "[WARN] PDF以外を無視しました: $path"; @() } else { @($item) }
-        }
+        try { $files = @(Get-PdfInputEntries -InputPath $path) }
+        catch { Write-LogUI "[WARN] $($_.Exception.Message)"; continue }
         foreach ($file in $files) {
+            if ($file.error) { Write-LogUI "[WARN] $($file.error)"; continue }
             $alreadyQueued = @($script:QueuePaths | Where-Object {
-                ([string]$_).Equals($file.FullName, [System.StringComparison]::OrdinalIgnoreCase)
+                ([string]$_).Equals($file.path, [System.StringComparison]::OrdinalIgnoreCase)
             }).Count -gt 0
             if ($alreadyQueued) { continue }
-            $script:QueuePaths.Add($file.FullName)
-            $queueItem = New-GuiQueueItem -InputPath $file.FullName -Mode (Get-GuiModeId) -SafetyMode ([string]$cmbSafety.SelectedItem) -TargetBytes (Get-GuiTargetBytes)
+            $script:QueuePaths.Add($file.path)
+            $queueItem = New-GuiQueueItem -InputPath $file.path -Mode (Get-GuiModeId) -SafetyMode ([string]$cmbSafety.SelectedItem) -TargetBytes (Get-GuiTargetBytes)
             [void](Add-GuiQueueItem -Queue $script:Queue -Item $queueItem)
             [void](Set-GuiQueueItemState -Item $queueItem -State 'analyzing')
         }
@@ -810,10 +809,18 @@ function Invoke-StatusLine {
             $file = if ($obj.PSObject.Properties['file']) { [string]$obj.file } else { '' }
             $reason = if ($obj.PSObject.Properties['reason']) { [string]$obj.reason } else { '' }
             if ($file) {
-                $queueItem = @($script:Queue.items | Where-Object { ([string]$_.input_path).Equals($file, [System.StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1
-                if ($queueItem) {
+                $itemId = Get-GuiPropertyValue -Object $obj -Name 'item_id'
+                $queueItem = $script:PreflightItems | Where-Object item_id -eq $itemId | Select-Object -First 1
+                if ($queueItem -and $queueItem.state -eq 'analyzing') {
                     if ($queueItem.PSObject.Properties['analysis']) { $queueItem.analysis = $obj } else { Add-Member -InputObject $queueItem -NotePropertyName analysis -NotePropertyValue $obj }
-                    if ($queueItem.state -eq 'analyzing') { [void](Set-GuiQueueItemState -Item $queueItem -State 'ready') }
+                    if ($queueItem.state -eq 'analyzing') {
+                        $action = Get-GuiPropertyValue -Object $obj -Name 'safety_action' -Default 'unavailable'
+                        $status = Get-GuiPropertyValue -Object $obj -Name 'status' -Default 'fail'
+                        $next = if ($status -eq 'fail') { 'fail' } elseif ($action -in @('skip','unavailable')) { 'skip' } else { 'ready' }
+                        $queueItem.retryable = $next -eq 'fail'
+                        $queueItem.result = $null
+                        [void](Set-GuiQueueItemState -Item $queueItem -State $next)
+                    }
                 }
                 Update-SafetyConfirmationGate
                 Write-LogUI ("[診断] {0} {1} ({2})" -f (Split-Path -Leaf $file), (Get-DiagnosticMessage -Code $reason -Data $script:DiagnosticMessages), $reason)
@@ -867,18 +874,15 @@ function Invoke-StatusLine {
             $isAborted = $status -eq 'fail' -and ($failReason -eq 'aborted' -or $stopReason -eq 'aborted')
             if ($isAborted) { $script:ChildReportedAbort = $true }
             if ($script:LastInFlightFile) {
-                $queueItem = @($script:Queue.items | Where-Object {
-                    ([string]$_.input_path).Equals($script:LastInFlightFile, [System.StringComparison]::OrdinalIgnoreCase)
-                }) | Select-Object -First 1
-                if ($queueItem) {
+                $itemId = Get-GuiPropertyValue -Object $obj -Name 'item_id'
+                $queueItem = $script:CompressionItems | Where-Object item_id -eq $itemId | Select-Object -First 1
+                if ($queueItem -and $queueItem.state -eq 'running') {
                     try {
                         if ($queueItem.PSObject.Properties['result']) { $queueItem.result = $obj } else { Add-Member -InputObject $queueItem -NotePropertyName result -NotePropertyValue $obj }
                         if ($obj.PSObject.Properties['policy_reason']) {
                             if ($queueItem.PSObject.Properties['policy_reason']) { $queueItem.policy_reason = [string]$obj.policy_reason }
                             else { Add-Member -InputObject $queueItem -NotePropertyName policy_reason -NotePropertyValue ([string]$obj.policy_reason) }
                         }
-                        if ($queueItem.state -eq 'ready') { [void](Set-GuiQueueItemState -Item $queueItem -State 'running') }
-                        if ($queueItem.state -in @('pending','analyzing')) { [void](Set-GuiQueueItemState -Item $queueItem -State 'ready'); [void](Set-GuiQueueItemState -Item $queueItem -State 'running') }
                         $terminalState = if ($isAborted) {
                             'cancelled'
                         } else {
@@ -888,7 +892,10 @@ function Invoke-StatusLine {
                                 default { 'fail' }
                             }
                         }
-                        if ($queueItem.state -eq 'running') { [void](Set-GuiQueueItemState -Item $queueItem -State $terminalState) }
+                        if ($queueItem.state -eq 'running') {
+                            $queueItem.retryable = $terminalState -eq 'fail'
+                            [void](Set-GuiQueueItemState -Item $queueItem -State $terminalState)
+                        }
                     } catch {
                         Write-LogUI ("[WARN] キュー状態を更新できません: {0}" -f $_.Exception.Message)
                     }
@@ -1092,10 +1099,14 @@ function Clear-GuiCurrentManifest {
     $script:CurrentManifestPath = $null
 }
 
+$script:PreflightItems = @()
+$script:CompressionItems = @()
+
 function Start-GuiPreflightBatch {
     if ($script:ChildProc) { return }
     $pending = @($script:Queue.items | Where-Object { $_.state -eq 'analyzing' })
     if ($pending.Count -eq 0) { Update-RunGate; return }
+    $script:PreflightItems = $pending
     $paths = @($pending | ForEach-Object { [string]$_.input_path })
     $strategy = Get-SelectedStrategyId -SelectedItem $cmbStrategy.SelectedItem
     if ([string]::IsNullOrWhiteSpace($strategy)) { $strategy = 'auto' }
@@ -1106,24 +1117,19 @@ function Start-GuiPreflightBatch {
     $allowRaster = $strategy -in @('gs-raster-low-quality','gs-raster-readable')
     $manifestInfo = $null
     try {
-        $useManifest = $paths.Count -gt 1
-        $inputArg = if ($useManifest) {
-            $manifestInfo = New-GuiManifestFile -Paths $paths -ModeId $modeId -SafetyId $safetyId -Target $targetBytes -AllowRaster:$allowRaster
-            $script:CurrentManifestPath = [string]$manifestInfo.path
-            $manifestInfo.path
-        } else { $paths[0] }
+        $manifestInfo = New-GuiManifestFile -Items $pending -ModeId $modeId -SafetyId $safetyId -Target $targetBytes -AllowRaster:$allowRaster
+        $script:CurrentManifestPath = [string]$manifestInfo.path
         $script:IsPreflightRunning = $true
         $riskNonce = if ($manifestInfo) { [string]$manifestInfo.nonce } else { '' }
-        $script:ChildProc = Start-CompressJob -InputArg $inputArg -OutputArg '' -StrategyArg $strategy -ForceArg $false -ModeArg $modeId -SafetyModeArg $safetyId -TargetBytesArg $targetBytes -AllowFullPageRasterArg:$allowRaster -UseManifestArg:$useManifest -RiskConsentNonceArg $riskNonce -AllowReducedVerificationArg:$chkConfirmSafety.Checked -PreflightOnlyArg
+        $script:ChildProc = Start-CompressJob -InputArg $manifestInfo.path -OutputArg '' -StrategyArg $strategy -ForceArg $false -ModeArg $modeId -SafetyModeArg $safetyId -TargetBytesArg $targetBytes -AllowFullPageRasterArg:$allowRaster -UseManifestArg -RiskConsentNonceArg $riskNonce -AllowReducedVerificationArg:$chkConfirmSafety.Checked -PreflightOnlyArg
         Write-LogUI ("[PREFLIGHT] {0} file(s) queued for one batch analysis" -f $paths.Count)
         $script:PreflightPollTimer.Start()
         Update-RemoveInputGate
         Update-RunGate
     } catch {
         Write-LogUI ("[ERROR] preflight failed to start: {0}" -f $_.Exception.Message)
-        foreach ($item in $pending) {
-            try { [void](Set-GuiQueueItemState -Item $item -State 'fail') } catch {}
-        }
+        Complete-GuiQueueRun -Items $pending -Reason 'child-start-failed'
+        $script:PreflightItems = @()
         Clear-GuiCurrentManifest
         $script:IsPreflightRunning = $false
         $script:ChildProc = $null
@@ -1154,16 +1160,9 @@ $script:PreflightPollTimer.Add_Tick({
     Clear-GuiCurrentManifest
     $script:ChildProc = $null
     $script:IsPreflightRunning = $false
-    if ($exit -ne 0) {
-        Write-LogUI ("[PREFLIGHT] child exit={0}" -f $exit)
-        foreach ($item in @($script:Queue.items | Where-Object { $_.state -eq 'analyzing' })) {
-            try { [void](Set-GuiQueueItemState -Item $item -State 'fail') } catch {}
-        }
-    } else {
-        foreach ($item in @($script:Queue.items | Where-Object { $_.state -eq 'analyzing' })) {
-            try { [void](Set-GuiQueueItemState -Item $item -State 'ready') } catch {}
-        }
-    }
+    if ($exit -ne 0) { Write-LogUI ("[PREFLIGHT] child exit={0}" -f $exit) }
+    Complete-GuiQueueRun -Items $script:PreflightItems -Reason 'child-result-missing'
+    $script:PreflightItems = @()
     Update-GuiQueueView
     Update-RemoveInputGate
     Update-RunGate
@@ -1270,15 +1269,16 @@ function Confirm-LossyRasterRun {
 }
 
 function New-GuiManifestFile {
-    param([Parameter(Mandatory)][string[]]$Paths,[Parameter(Mandatory)][string]$ModeId,[Parameter(Mandatory)][string]$SafetyId,[Nullable[long]]$Target,[switch]$AllowRaster)
+    param([Parameter(Mandatory)][object[]]$Items,[Parameter(Mandatory)][string]$ModeId,[Parameter(Mandatory)][string]$SafetyId,[Nullable[long]]$Target,[switch]$AllowRaster)
     if (-not (Test-Path -LiteralPath $script:WorkRoot)) { New-Item -ItemType Directory -Path $script:WorkRoot -Force | Out-Null }
     $runDir = Join-Path $script:WorkRoot ("gui-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
     $manifestPath = Join-Path $runDir 'input.manifest.json'
     $nonce = ([Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N'))
-    $items = foreach ($path in $Paths) {
+    $manifestItems = foreach ($item in $Items) {
         [ordered]@{
-            input_path = [System.IO.Path]::GetFullPath($path)
+            input_path = [IO.Path]::GetFullPath($item.input_path)
+            item_id = [string]$item.item_id
             mode = $null
             safety_mode = $null
             target_bytes = $null
@@ -1296,7 +1296,7 @@ function New-GuiManifestFile {
             target_bytes = if ($null -ne $Target) { [long]$Target } else { $null }
             ocr = [ordered]@{ enabled = $false; languages = @() }
         }
-        items = @($items)
+        items = @($manifestItems)
     }
     $manifest.risk_consent = [ordered]@{ nonce = $nonce; work_dir = $runDir }
     $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
@@ -1441,11 +1441,28 @@ $txtOutput.Add_TextChanged({
 })
 
 $chkConfirmSafety.Add_CheckedChanged({
+    if (!$script:ChildProc) {
+        foreach ($item in $script:Queue.items | Where-Object state -eq 'ready') {
+            if ((Get-GuiPropertyValue -Object $item.analysis -Name 'safety_action') -eq 'confirm' -or !$chkConfirmSafety.Checked) {
+                [void](Set-GuiQueueItemState -Item $item -State 'analyzing')
+            }
+        }
+        if (@($script:Queue.items | Where-Object state -eq 'analyzing').Count) { Start-GuiPreflightBatch }
+    }
     Update-SafetyConfirmationGate
     Update-RunGate
 })
 
 $btnRun.Add_Click({
+    $retry = @($script:Queue.items | Where-Object { $_.state -eq 'fail' -and $_.retryable })
+    if ($retry.Count) {
+        foreach ($item in $retry) {
+            $item.analysis = $null
+            [void](Set-GuiQueueItemState -Item $item -State 'analyzing')
+        }
+        Start-GuiPreflightBatch
+        return
+    }
     Update-SafetyConfirmationGate
     if ($script:SafetyConfirmationPending) {
         [System.Windows.Forms.MessageBox]::Show('圧縮前診断が完了していないか、検出結果が不確実です。確認チェックを入れてから実行してください。', 'pdf-compressor', 'OK', 'Warning') | Out-Null
@@ -1481,6 +1498,7 @@ $btnRun.Add_Click({
     }
 
     Reset-RunState
+    $script:CompressionItems = $readyItems
     foreach ($item in $readyItems) {
         if ($item.state -eq 'cancelled') { [void](Set-GuiQueueItemState -Item $item -State 'ready') }
         [void](Set-GuiQueueItemState -Item $item -State 'running')
@@ -1489,29 +1507,24 @@ $btnRun.Add_Click({
     Set-UIEnabled $false
     $readyPaths = @($readyItems | ForEach-Object { [string]$_.input_path })
     $script:LastInFlightFile = if ($readyPaths.Count -gt 0) { $readyPaths[0] } else { $null }
-    $useManifest = $readyPaths.Count -gt 1
-    $manifestInfo = $null
-    $inputArg = if ($useManifest) {
-        $manifestInfo = New-GuiManifestFile -Paths $readyPaths -ModeId $modeId -SafetyId $safetyId -Target $targetBytes -AllowRaster:$allowRaster
-        $script:CurrentManifestPath = [string]$manifestInfo.path
-        $manifestInfo.path
-    } else {
-        $readyPaths[0]
-    }
-    $riskNonce = if ($manifestInfo) { [string]$manifestInfo.nonce } else { '' }
-    Write-LogUI ("[RUN] input_count={0} mode={1} safety={2} strategy={3} target={4} force={5} output='{6}'" -f $readyPaths.Count, $modeId, $safetyId, $strategy, $targetBytes, [bool]$chkForce.Checked, $outPath)
-
+    $completionReason = 'child-start-failed'
     try {
+        $manifestInfo = New-GuiManifestFile -Items $readyItems -ModeId $modeId -SafetyId $safetyId -Target $targetBytes -AllowRaster:$allowRaster
+        $script:CurrentManifestPath = [string]$manifestInfo.path
+        $riskNonce = if ($manifestInfo) { [string]$manifestInfo.nonce } else { '' }
+        Write-LogUI ("[RUN] input_count={0} mode={1} safety={2} strategy={3} target={4} force={5} output='{6}'" -f $readyPaths.Count, $modeId, $safetyId, $strategy, $targetBytes, [bool]$chkForce.Checked, $outPath)
+
         try {
             $script:CancelRequested = $false
             if (-not (Test-Path -LiteralPath $script:WorkRoot)) { [IO.Directory]::CreateDirectory($script:WorkRoot) | Out-Null }
             $script:CancelFilePath = Join-Path $script:WorkRoot ("cancel-{0}-{1}.request" -f $PID, [Guid]::NewGuid().ToString('N'))
-            $script:ChildProc = Start-CompressJob -InputArg $inputArg -OutputArg $outPath -StrategyArg $strategy -ForceArg ([bool]$chkForce.Checked) -ModeArg $modeId -SafetyModeArg $safetyId -TargetBytesArg $targetBytes -AllowFullPageRasterArg:$allowRaster -UseManifestArg:$useManifest -RiskConsentNonceArg $riskNonce -AllowReducedVerificationArg:$chkConfirmSafety.Checked -CancelFileArg $script:CancelFilePath
+            $script:ChildProc = Start-CompressJob -InputArg $manifestInfo.path -OutputArg $outPath -StrategyArg $strategy -ForceArg ([bool]$chkForce.Checked) -ModeArg $modeId -SafetyModeArg $safetyId -TargetBytesArg $targetBytes -AllowFullPageRasterArg:$allowRaster -UseManifestArg -RiskConsentNonceArg $riskNonce -AllowReducedVerificationArg:$chkConfirmSafety.Checked -CancelFileArg $script:CancelFilePath
         } catch {
             Write-LogUI ("[ERROR] " + $_.Exception.Message)
             return
         }
 
+        $completionReason = 'child-result-missing'
         # Drive the message loop until the child exits, draining queued lines each tick.
         while ($script:ChildProc -and -not $script:ChildProc.HasExited) {
             Receive-OutputQueues
@@ -1537,6 +1550,9 @@ $btnRun.Add_Click({
     } catch {
         Write-LogUI ("[ERROR] " + $_.Exception.Message)
     } finally {
+        Complete-GuiQueueRun -Items $script:CompressionItems -Reason $completionReason -Cancelled:$script:CancelRequested
+        $script:CompressionItems = @()
+        Update-GuiQueueView
         Clear-OutputEventBridge
         if ($script:CurrentManifestPath -and (Test-Path -LiteralPath $script:CurrentManifestPath)) {
             $manifestDir = Split-Path -Parent $script:CurrentManifestPath

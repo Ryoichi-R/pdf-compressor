@@ -44,6 +44,12 @@ exit 3
         return $Path
     }
 
+    function New-KnownFeatureResult {
+        $features = @{}
+        foreach ($name in (Get-SafetyPolicyDefinition).features.PSObject.Properties.Name) { $features[$name] = 'absent' }
+        return $features
+    }
+
     function New-TestSnapshot {
         param([int]$PageCount = 1,[object[]]$Pages)
         if ($null -eq $Pages) {
@@ -73,7 +79,7 @@ Describe 'Invoke-QpdfCheck exit contract' {
 Describe 'qpdf warning normalization and delta policy' {
     It 'accepts the same warning category despite offset and object changes' {
         $fake = New-WarningQpdf -Path (Join-Path $TestDrive 'qpdf-warning.ps1')
-        $result = Validate-CompressedPdf -InputPdf (Join-Path $TestDrive 'input.pdf') -CandidatePdf (Join-Path $TestDrive 'candidate-same-warning.pdf') -QpdfExe $fake -PdfInfoExe 'unused' -SafetyMode Safe
+        $result = Validate-CompressedPdf -InputPdf (Join-Path $TestDrive 'input.pdf') -CandidatePdf (Join-Path $TestDrive 'candidate-same-warning.pdf') -QpdfExe $fake -PdfInfoExe 'unused' -BeforeStructure (New-TestSnapshot) -AfterStructure (New-TestSnapshot) -BeforeFeatures (New-KnownFeatureResult) -AfterFeatures (New-KnownFeatureResult) -SafetyMode Safe
         $result.accepted | Should -BeTrue
         $result.status | Should -Be 'verified'
         $result.qpdf_check.new_warnings | Should -BeNullOrEmpty
@@ -81,7 +87,7 @@ Describe 'qpdf warning normalization and delta policy' {
 
     It 'rejects a new warning category in Safe mode' {
         $fake = New-WarningQpdf -Path (Join-Path $TestDrive 'qpdf-warning.ps1')
-        $result = Validate-CompressedPdf -InputPdf (Join-Path $TestDrive 'input.pdf') -CandidatePdf (Join-Path $TestDrive 'candidate-new-warning.pdf') -QpdfExe $fake -PdfInfoExe 'unused' -SafetyMode Safe
+        $result = Validate-CompressedPdf -InputPdf (Join-Path $TestDrive 'input.pdf') -CandidatePdf (Join-Path $TestDrive 'candidate-new-warning.pdf') -QpdfExe $fake -PdfInfoExe 'unused' -BeforeStructure (New-TestSnapshot) -AfterStructure (New-TestSnapshot) -BeforeFeatures (New-KnownFeatureResult) -AfterFeatures (New-KnownFeatureResult) -SafetyMode Safe
         $result.accepted | Should -BeFalse
         $result.status | Should -Be 'rejected'
         $result.reasons | Should -Contain 'new-qpdf-warning:stream'
@@ -89,14 +95,14 @@ Describe 'qpdf warning normalization and delta policy' {
 
     It 'accepts a warning-category decrease without inventing a new warning' {
         $fake = New-WarningQpdf -Path (Join-Path $TestDrive 'qpdf-warning.ps1')
-        $result = Validate-CompressedPdf -InputPdf (Join-Path $TestDrive 'input.pdf') -CandidatePdf (Join-Path $TestDrive 'candidate-decreased-warning.pdf') -QpdfExe $fake -PdfInfoExe 'unused' -SafetyMode Safe
+        $result = Validate-CompressedPdf -InputPdf (Join-Path $TestDrive 'input.pdf') -CandidatePdf (Join-Path $TestDrive 'candidate-decreased-warning.pdf') -QpdfExe $fake -PdfInfoExe 'unused' -BeforeStructure (New-TestSnapshot) -AfterStructure (New-TestSnapshot) -BeforeFeatures (New-KnownFeatureResult) -AfterFeatures (New-KnownFeatureResult) -SafetyMode Safe
         $result.accepted | Should -BeTrue
         $result.status | Should -Be 'verified'
     }
 
     It 'rejects an unclassified warning in Safe mode even when input and output match' {
         $fake = New-FakeQpdf -Path (Join-Path $TestDrive 'qpdf-unclassified.ps1') -ExitCode 3 -Output 'WARNING: an unclassified condition'
-        $result = Validate-CompressedPdf -InputPdf (Join-Path $TestDrive 'input.pdf') -CandidatePdf (Join-Path $TestDrive 'candidate-same-warning.pdf') -QpdfExe $fake -PdfInfoExe 'unused' -SafetyMode Safe
+        $result = Validate-CompressedPdf -InputPdf (Join-Path $TestDrive 'input.pdf') -CandidatePdf (Join-Path $TestDrive 'candidate-same-warning.pdf') -QpdfExe $fake -PdfInfoExe 'unused' -BeforeStructure (New-TestSnapshot) -AfterStructure (New-TestSnapshot) -BeforeFeatures (New-KnownFeatureResult) -AfterFeatures (New-KnownFeatureResult) -SafetyMode Safe
         $result.accepted | Should -BeFalse
         $result.status | Should -Be 'rejected'
         $result.reasons | Should -Contain 'unclassified-qpdf-warning'
@@ -174,5 +180,97 @@ exit 0
         $result = Compare-PdfStructureSnapshot -Before $before -After $cropped -Tolerance 0.6
         $result.equal | Should -BeFalse
         $result.reasons | Should -Contain 'crop-box-mismatch'
+    }
+}
+
+BeforeDiscovery {
+    $states = @('present','absent','indeterminate','unavailable')
+    $script:featurePairs = foreach ($before in $states) { foreach ($after in $states) { @{ Before = $before; After = $after } } }
+}
+
+# F02: 保持必須機能（Safeではpreserve）の前後16組。検出不能を成功側へ補完しない。
+Describe 'Validate-CompressedPdf four-state feature matrix (F02)' {
+    BeforeAll {
+        $script:matrixQpdf = New-FakeQpdf -Path (Join-Path $TestDrive 'qpdf-clean.ps1') -ExitCode 0
+        $script:matrixInput = Join-Path $TestDrive 'matrix-input.pdf'
+        $script:matrixCandidate = Join-Path $TestDrive 'matrix-candidate.pdf'
+        Set-Content -LiteralPath $script:matrixInput -Value '%PDF-1.4' -Encoding ascii
+        Set-Content -LiteralPath $script:matrixCandidate -Value '%PDF-1.4' -Encoding ascii
+
+        function Invoke-MatrixValidation {
+            param([string]$Before,[string]$After,[string]$Mode,[string]$Feature = 'outlines')
+            $beforeFeatures = New-KnownFeatureResult; $beforeFeatures[$Feature] = $Before
+            $afterFeatures = New-KnownFeatureResult; $afterFeatures[$Feature] = $After
+            Validate-CompressedPdf -InputPdf $script:matrixInput -CandidatePdf $script:matrixCandidate -QpdfExe $script:matrixQpdf -PdfInfoExe 'unused' -BeforeStructure (New-TestSnapshot) -AfterStructure (New-TestSnapshot) -BeforeFeatures $beforeFeatures -AfterFeatures $afterFeatures -SafetyMode $Mode
+        }
+
+        function Get-ExpectedUnknownStatus {
+            param([string]$Before,[string]$After)
+            if ('unavailable' -in @($Before,$After)) { return 'unavailable' }
+            if ('indeterminate' -in @($Before,$After)) { return 'indeterminate' }
+            return $null
+        }
+    }
+
+    It 'Safe <Before> -> <After>: never accepts an unknown state or a preserved-feature loss' -ForEach $script:featurePairs {
+        $result = Invoke-MatrixValidation -Before $Before -After $After -Mode Safe
+        $unknown = Get-ExpectedUnknownStatus -Before $Before -After $After
+        if ($unknown) {
+            $result.accepted | Should -BeFalse
+            $result.status | Should -Be 'rejected'
+            foreach ($state in @($Before,$After) | Where-Object { $_ -in @('indeterminate','unavailable') } | Select-Object -Unique) {
+                $result.reasons | Should -Contain "feature-$($state):outlines"
+            }
+        } elseif ($Before -eq 'present' -and $After -eq 'absent') {
+            $result.accepted | Should -BeFalse
+            $result.status | Should -Be 'rejected'
+            $result.reasons | Should -Contain 'feature-loss:outlines'
+            $result.features.losses | Should -Contain 'outlines'
+        } else {
+            $result.accepted | Should -BeTrue
+            $result.status | Should -Be 'verified'
+        }
+    }
+
+    It 'Warn <Before> -> <After>: keeps unknown states visible instead of verified' -ForEach $script:featurePairs {
+        $result = Invoke-MatrixValidation -Before $Before -After $After -Mode Warn
+        $unknown = Get-ExpectedUnknownStatus -Before $Before -After $After
+        if ($unknown) {
+            $result.status | Should -Be $unknown
+            $result.status | Should -Not -Be 'verified'
+        } elseif ($Before -eq 'present' -and $After -eq 'absent') {
+            $result.status | Should -Be 'warning'
+            $result.reasons | Should -Contain 'feature-loss-warning:outlines'
+        } else {
+            $result.status | Should -Be 'verified'
+        }
+        $result.accepted | Should -BeTrue
+    }
+
+    It 'Off <Before> -> <After>: records a loss without claiming the preservation check' -ForEach $script:featurePairs {
+        $result = Invoke-MatrixValidation -Before $Before -After $After -Mode Off
+        $result.accepted | Should -BeTrue
+        if ($Before -eq 'present' -and $After -eq 'absent') { $result.reasons | Should -Contain 'feature-loss-recorded:outlines' }
+        $result.features.losses | Should -Not -Contain 'outlines'
+    }
+
+    It 'never reports verified for unknown <Feature> detection in <Mode>' -ForEach @(
+        foreach ($feature in @('digital_signature','encrypted')) {
+            foreach ($mode in @('Safe','Warn','Off')) {
+                foreach ($state in @('indeterminate','unavailable')) { @{ Feature = $feature; Mode = $mode; State = $state } }
+            }
+        }
+    ) {
+        $result = Invoke-MatrixValidation -Before 'absent' -After $State -Mode $Mode -Feature $Feature
+        $result.status | Should -Not -Be 'verified'
+        $result.reasons | Should -Contain "feature-$($State):$Feature"
+        if ($Mode -eq 'Safe') { $result.accepted | Should -BeFalse }
+    }
+
+    It 'rejects a page structure mismatch in <Mode>' -ForEach @(@{ Mode = 'Safe' }, @{ Mode = 'Warn' }, @{ Mode = 'Off' }) {
+        $after = New-TestSnapshot -Pages @([pscustomobject]@{ media_box = @(0,0,612,792); crop_box = @(0,0,612,792); rotate = 90 })
+        $result = Validate-CompressedPdf -InputPdf $script:matrixInput -CandidatePdf $script:matrixCandidate -QpdfExe $script:matrixQpdf -PdfInfoExe 'unused' -BeforeStructure (New-TestSnapshot) -AfterStructure $after -BeforeFeatures (New-KnownFeatureResult) -AfterFeatures (New-KnownFeatureResult) -SafetyMode $Mode
+        $result.accepted | Should -BeFalse
+        $result.status | Should -Be 'rejected'
     }
 }

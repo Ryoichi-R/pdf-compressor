@@ -14,6 +14,7 @@ function New-SyntheticPdf {
         [ValidateRange(1, 4000)][int]$RasterHeight = 160,
         [switch]$IncludeAcroForm,
         [switch]$IncludeAttachmentsOutlinesLinks,
+        [string]$XmpMetadata,
         [long]$TargetBytes = 0
     )
 
@@ -34,6 +35,8 @@ function New-SyntheticPdf {
     $outlinesId = if ($IncludeAttachmentsOutlinesLinks) { $id = $nextObjectId; $nextObjectId++; $id } else { 0 }
     $linkId = if ($IncludeAttachmentsOutlinesLinks) { $id = $nextObjectId; $nextObjectId++; $id } else { 0 }
 
+    $metadataId = if ($XmpMetadata) { $id = $nextObjectId; $nextObjectId++; $id } else { 0 }
+
     $catalogExtras = [System.Collections.Generic.List[string]]::new()
     if ($IncludeAcroForm) { $catalogExtras.Add("/AcroForm $acroFormId 0 R") }
     if ($IncludeAttachmentsOutlinesLinks) {
@@ -41,6 +44,7 @@ function New-SyntheticPdf {
         $catalogExtras.Add("/Outlines $outlinesId 0 R")
         $catalogExtras.Add('/PageMode /UseOutlines')
     }
+    if ($metadataId) { $catalogExtras.Add("/Metadata $metadataId 0 R") }
     $objects.Add("<< /Type /Catalog /Pages 2 0 R $($catalogExtras -join ' ') >>")
     for ($page = 1; $page -le $PageCount; $page++) {
         $pageObjectId = 3 + (($page - 1) * 2)
@@ -98,6 +102,12 @@ function New-SyntheticPdf {
         $objects.Add("<< /Title (Synthetic outline) /Parent $outlinesId 0 R /Dest [3 0 R /Fit] >>")
         $objects.Add("<< /Type /Outlines /First $outlineItemId 0 R /Last $outlineItemId 0 R /Count 1 >>")
         $objects.Add('<< /Type /Annot /Subtype /Link /Rect [72 700 300 735] /Border [0 0 1] /A << /S /URI /URI (https://example.invalid/fixture) >> >>')
+    }
+
+    if ($metadataId) {
+        $length = [Text.Encoding]::ASCII.GetByteCount($XmpMetadata)
+        $lf = [char]10
+        $objects.Add("<< /Type /Metadata /Subtype /XML /Length $length >>$($lf)stream$lf$XmpMetadata$($lf)endstream")
     }
 
     if ($objects.Count -ne ($nextObjectId - 1)) {
