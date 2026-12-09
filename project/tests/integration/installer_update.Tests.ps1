@@ -55,7 +55,7 @@ Describe 'installed package integration' -Tag 'WindowsOnly' {
             . $synthetic
             New-SyntheticPdf -OutputPath $input -PageCount 50 -TargetBytes 10MB | Out-Null
             $cli = Join-Path $root 'compress.bat'
-            $output = & $cli $input 2>&1
+            $output = & $cli -InputPath $input -Force 2>&1
             $LASTEXITCODE | Should -BeIn @(0, 4, 6)
             @(Get-ChildItem -Path (Join-Path $root 'output') -Recurse -File -Filter '*.pdf' -ErrorAction SilentlyContinue).Count | Should -BeGreaterThan 0
 

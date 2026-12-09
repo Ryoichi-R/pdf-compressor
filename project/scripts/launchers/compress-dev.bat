@@ -4,7 +4,7 @@ REM === pdf-compressor entrypoint ===
 REM NOTE: Japanese text must NOT appear in .bat files (cmd.exe UTF-8 bug).
 REM
 REM Flow: compress.bat -> _internal/compress.ps1 -> analyze -> select -> invoke gs/qpdf
-REM PDF path is passed via temp file to avoid command injection.
+REM Interactive input is transported through an environment variable and a UTF-8 file.
 REM See _internal\ARCHITECTURE.md for design details.
 
 for %%I in ("%~dp0..\..") do set "TOOLDIR=%%~fI\"
@@ -16,36 +16,12 @@ if errorlevel 1 (
 )
 set "PSEXE=pwsh"
 
-REM --- Detect dependencies ---
-where gswin64c >nul 2>&1
-set "GS_MISSING=%ERRORLEVEL%"
-where qpdf >nul 2>&1
-set "QPDF_MISSING=%ERRORLEVEL%"
-where pdfinfo >nul 2>&1
-set "PDFINFO_MISSING=%ERRORLEVEL%"
-where pdfimages >nul 2>&1
-set "PDFIMAGES_MISSING=%ERRORLEVEL%"
+if "%~1"=="" goto :compress_loop
+%PSEXE% -NoProfile -ExecutionPolicy Bypass -File "%TOOLDIR%_internal\compress.ps1" %*
+set "RC=%ERRORLEVEL%"
+goto :report
 
-if not "%GS_MISSING%"=="0" goto :dep_check_fallback
-if not "%QPDF_MISSING%"=="0" goto :dep_check_fallback
-if not "%PDFINFO_MISSING%"=="0" goto :dep_check_fallback
-if not "%PDFIMAGES_MISSING%"=="0" goto :dep_check_fallback
-goto :have_deps
-
-:dep_check_fallback
-REM Tools not on PATH; let compress.ps1 try tool-paths.json before failing.
-goto :have_deps
-
-:have_deps
-
-REM --- Main loop ---
 :compress_loop
-
-if not "%~1"=="" (
-    set "PDF_PATH=%~1"
-    goto :do_compress
-)
-
 set "PDF_PATH="
 set /p PDF_PATH=PDF or folder path (drag-drop OK):
 if "%PDF_PATH%"=="" (
@@ -54,7 +30,6 @@ if "%PDF_PATH%"=="" (
 )
 set "PDF_PATH=%PDF_PATH:"=%"
 
-:do_compress
 echo.
 echo Compressing input path from temp file.
 echo.
@@ -73,6 +48,7 @@ if errorlevel 1 (
 set "RC=%ERRORLEVEL%"
 del /q "%ARGFILE%" >nul 2>&1
 
+:report
 if "%RC%"=="0" (
     echo.
     echo [SUCCESS] Compression completed.
@@ -84,7 +60,7 @@ if "%RC%"=="0" (
     echo [INFO] Invalid input path.
 ) else if "%RC%"=="4" (
     echo.
-    echo [INFO] Output already exists. Re-run with --Force to overwrite.
+    echo [INFO] Output already exists. Re-run with -Force to overwrite.
 ) else if "%RC%"=="5" (
     echo.
     echo [ERROR] Workspace policy violation. Internal output target is outside this tool directory.

@@ -279,7 +279,7 @@ $cmbStrategy.SelectedIndex = $idx
 $form.Controls.Add($cmbStrategy)
 
 $chkForce = New-Object System.Windows.Forms.CheckBox
-$chkForce.Text     = '既存出力を上書き (--Force)'
+$chkForce.Text     = '既存出力を上書き (-Force)'
 $chkForce.Location = New-Object System.Drawing.Point ($margin + 60 + $strategyW + 16), ($y + 2)
 $chkForce.AutoSize = $true
 $chkForce.Checked  = [bool]$script:Settings.force
@@ -471,6 +471,7 @@ $script:PreflightTimer = New-Object System.Windows.Forms.Timer
 $script:PreflightTimer.Interval = 400
 $script:PreflightPollTimer = New-Object System.Windows.Forms.Timer
 $script:PreflightPollTimer.Interval = 50
+$script:RefreshAfterPreflight = $false
 $script:IsPreflightRunning = $false
 
 # ----------------------------------------------------------------------------
@@ -663,7 +664,7 @@ function Show-GuiDiagnosticsDialog {
     try {
         $script:GuiCapabilities = Get-ToolCapabilities -CachePath (Join-Path $script:ScriptDir 'data\tool-paths.json')
         $script:RequiredCapabilitiesAvailable = [bool]$script:GuiCapabilities.safe_ready
-        $report = Get-PdfCompressorDiagnostics -ToolRoot $script:ToolRoot -Capabilities $script:GuiCapabilities -OutputRoot $outputRoot -WorkRoot $script:WorkRoot -LogPath (Join-Path $outputRoot 'compress.log.jsonl')
+        $report = Get-PdfCompressorDiagnostics -ToolRoot $script:ToolRoot -Capabilities $script:GuiCapabilities -OutputRoot $outputRoot -WorkRoot $script:WorkRoot -LogPath $script:LogJsonl
         Update-RunGate
     } catch {
         $report = [pscustomobject]@{ error = $_.Exception.Message; safe_ready = $false; missing_required = @(); tools = @(); write_checks = @(); telemetry = 'none'; pdf_content_external = $false }
@@ -1163,6 +1164,10 @@ $script:PreflightPollTimer.Add_Tick({
     if ($exit -ne 0) { Write-LogUI ("[PREFLIGHT] child exit={0}" -f $exit) }
     Complete-GuiQueueRun -Items $script:PreflightItems -Reason 'child-result-missing'
     $script:PreflightItems = @()
+    if ($script:RefreshAfterPreflight) {
+        $script:RefreshAfterPreflight = $false
+        Request-GuiPreflightRefresh
+    }
     Update-GuiQueueView
     Update-RemoveInputGate
     Update-RunGate
@@ -1305,8 +1310,8 @@ function New-GuiManifestFile {
 
 function Get-GuiSelectedQueueItem {
     if ($dgvQueue.SelectedRows.Count -gt 0) {
-        $index = [int]$dgvQueue.SelectedRows[0].Index
-        if ($index -ge 0 -and $index -lt $script:Queue.items.Count) { return $script:Queue.items[$index] }
+        $itemId = [string]$dgvQueue.SelectedRows[0].Tag
+        return $script:Queue.items | Where-Object item_id -eq $itemId | Select-Object -First 1
     }
     return $null
 }
@@ -1440,22 +1445,38 @@ $txtOutput.Add_TextChanged({
     Update-OutputValidationStyle -Path $txtOutput.Text
 })
 
-$chkConfirmSafety.Add_CheckedChanged({
-    if (!$script:ChildProc) {
-        foreach ($item in $script:Queue.items | Where-Object state -eq 'ready') {
-            if ((Get-GuiPropertyValue -Object $item.analysis -Name 'safety_action') -eq 'confirm' -or !$chkConfirmSafety.Checked) {
-                [void](Set-GuiQueueItemState -Item $item -State 'analyzing')
-            }
-        }
-        if (@($script:Queue.items | Where-Object state -eq 'analyzing').Count) { Start-GuiPreflightBatch }
+function Request-GuiPreflightRefresh {
+    if ($script:IsPreflightRunning) {
+        $script:RefreshAfterPreflight = $true
+        return
     }
+    if ($script:ChildProc) { return }
+    foreach ($item in $script:Queue.items) {
+        if ($item.state -notin @('ready','analyzing','cancelled') -and
+            !($item.state -eq 'skip' -and !$item.result)) { continue }
+        $item.analysis = $null
+        $item.mode = Get-GuiModeId
+        $item.safety_mode = [string]$cmbSafety.SelectedItem
+        $item.target_bytes = Get-GuiTargetBytes
+        [void](Set-GuiQueueItemState -Item $item -State 'analyzing')
+    }
+    Update-GuiQueueView
     Update-SafetyConfirmationGate
-    Update-RunGate
-})
+    Update-RunGate | Out-Null
+    $script:PreflightTimer.Stop()
+    if (@($script:Queue.items | Where-Object state -eq 'analyzing').Count) { $script:PreflightTimer.Start() }
+}
+
+$cmbMode.Add_SelectedIndexChanged({ Request-GuiPreflightRefresh })
+$cmbStrategy.Add_SelectedIndexChanged({ Request-GuiPreflightRefresh })
+$cmbSafety.Add_SelectedIndexChanged({ Request-GuiPreflightRefresh })
+$txtTarget.Add_TextChanged({ Request-GuiPreflightRefresh })
+$chkConfirmSafety.Add_CheckedChanged({ Request-GuiPreflightRefresh })
 
 $btnRun.Add_Click({
+    $readyItems = @($script:Queue.items | Where-Object { $_.state -in @('ready','cancelled') })
     $retry = @($script:Queue.items | Where-Object { $_.state -eq 'fail' -and $_.retryable })
-    if ($retry.Count) {
+    if ($readyItems.Count -eq 0 -and $retry.Count) {
         foreach ($item in $retry) {
             $item.analysis = $null
             [void](Set-GuiQueueItemState -Item $item -State 'analyzing')
@@ -1468,7 +1489,6 @@ $btnRun.Add_Click({
         [System.Windows.Forms.MessageBox]::Show('圧縮前診断が完了していないか、検出結果が不確実です。確認チェックを入れてから実行してください。', 'pdf-compressor', 'OK', 'Warning') | Out-Null
         return
     }
-    $readyItems = @($script:Queue.items | Where-Object { $_.state -in @('ready','cancelled') })
     if ($readyItems.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($txtInput.Text)) {
         Add-GuiInputPaths -Paths ($txtInput.Text -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         $readyItems = @($script:Queue.items | Where-Object { $_.state -in @('ready','cancelled') })

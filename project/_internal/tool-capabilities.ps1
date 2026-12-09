@@ -17,7 +17,10 @@ if (-not (Get-Command Find-ToolExecutable -ErrorAction SilentlyContinue)) {
 function Get-ToolVersionSafe {
     param([Parameter(Mandatory)][string]$Path)
     try {
-        $output = @(& $Path '--version' 2>&1 | Select-Object -First 2)
+        $versionArgument = if ([IO.Path]::GetFileNameWithoutExtension($Path) -in @('pdfinfo','pdfimages','pdfsig','pdfdetach','pdftoppm')) { '-v' } else { '--version' }
+        $lines = @(& $Path $versionArgument 2>&1)
+        if ($LASTEXITCODE -ne 0) { return 'unknown' }
+        $output = @($lines | Select-Object -First 2)
         $text = (($output | ForEach-Object { [string]$_ }) -join ' ').Trim()
         if ($text.Length -gt 160) { $text = $text.Substring(0,160) }
         return $text

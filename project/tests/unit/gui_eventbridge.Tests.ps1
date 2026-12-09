@@ -137,7 +137,7 @@ Describe 'gui.ps1 preflight and diagnostic UX' {
     It 'offers an independent diagnostics dialog and uses the shared diagnostic implementation' {
         $script:guiText | Should -Match '\$btnDiagnostics\.Text\s*=\s*''診断'''
         $script:guiText | Should -Match 'function\s+Show-GuiDiagnosticsDialog'
-        $script:guiText | Should -Match 'Get-PdfCompressorDiagnostics'
+        $script:guiText | Should -Match 'Get-PdfCompressorDiagnostics[^\r\n]+-LogPath\s+\$script:LogJsonl'
         $script:guiText | Should -Match '\. \$script:DiagnosticsPs1'
         $script:guiText | Should -Not -Match 'function\s+Get-GuiDiagnosticMessage'
     }
@@ -242,5 +242,50 @@ Describe 'GUI child exit reconciliation' {
         $outside.state | Should -Be 'analyzing'
         (Test-RunAvailability -Queue $queue).enabled | Should -BeTrue
         (Set-GuiQueueItemState -Item $missing -State 'analyzing').state | Should -Be 'analyzing'
+    }
+}
+
+Describe 'queue selection and Run dispatch' {
+    BeforeAll {
+        $gui = Join-Path $PSScriptRoot '..\..\_internal\gui.ps1'
+        $tokens = $null; $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile($gui,[ref]$tokens,[ref]$errors)
+        $selected = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-GuiSelectedQueueItem' },$true)
+        . ([scriptblock]::Create($selected.Extent.Text))
+        $click = $ast.Find({ param($n) $n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Expression.Extent.Text -eq '$btnRun' -and $n.Member.Value -eq 'Add_Click' },$true)
+        $onRun = $click.Arguments[0].ScriptBlock.GetScriptBlock()
+        . (Join-Path $PSScriptRoot '..\..\_internal\gui-queue.ps1')
+        function Start-GuiPreflightBatch { $script:retried = $true }
+        function Update-SafetyConfirmationGate { $script:SafetyConfirmationPending = $false }
+        function Get-SelectedStrategyId { 'auto' }
+        function Get-GuiModeId { 'auto' }
+        function Get-GuiTargetBytes { $null }
+        function Confirm-LossyRasterRun { $true }
+        function Reset-RunState { throw 'compression branch reached' }
+    }
+
+    It 'opens the item tagged on the selected row after sorting' {
+        $script:Queue = @{ items = @([pscustomobject]@{ item_id = 'b' },[pscustomobject]@{ item_id = 'a' }) }
+        $dgvQueue = @{ SelectedRows = @(@{ Index = 0; Tag = 'a' }) }
+        (Get-GuiSelectedQueueItem).item_id | Should -Be 'a'
+    }
+
+    It 'runs ready items before retrying failures and can retry a failure on its own' {
+        $failed = New-GuiQueueItem -InputPath (Join-Path $TestDrive 'broken.pdf')
+        $failed.state = 'fail'; $failed.retryable = $true
+        $ready = New-GuiQueueItem -InputPath (Join-Path $TestDrive 'ready.pdf')
+        $ready.state = 'ready'
+        $script:Queue = @{ items = @($failed,$ready) }
+        $txtOutput = $txtTarget = @{ Text = '' }
+        $cmbStrategy = @{ SelectedItem = 'auto' }
+        $cmbSafety = @{ SelectedItem = 'Safe' }
+        $script:retried = $false
+        { & $onRun } | Should -Throw '*compression branch reached*'
+        $script:retried | Should -BeFalse
+        $failed.state | Should -Be 'fail'
+        $script:Queue.items = @($failed)
+        & $onRun
+        $script:retried | Should -BeTrue
+        $failed.state | Should -Be 'analyzing'
     }
 }

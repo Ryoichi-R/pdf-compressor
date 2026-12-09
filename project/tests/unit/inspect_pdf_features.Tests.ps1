@@ -79,6 +79,13 @@ Describe 'qpdf JSON process wrapper without an installed qpdf' {
         $result.text.Trim() | Should -Be '{"version":2}'
     }
 
+    It 'keeps usable JSON from a non-encrypted file when qpdf returns warnings' {
+        $fake = New-FakeQpdfExecutable -Name 'qpdf-warning' -Stdout '{"version":2,"encrypt":{"encrypted":false}}' -Stderr 'WARNING: recovered cross-reference table' -ExitCode 3
+        $result = Get-PdfQpdfJsonText -QpdfExe $fake -PdfPath $script:samplePdf
+        $result.state | Should -Be 'available'
+        ($result.text | ConvertFrom-Json).encrypt.encrypted | Should -BeFalse
+    }
+
     It 'classifies a password failure reported on stderr as encrypted' {
         $fake = New-FakeQpdfExecutable -Name 'qpdf-encrypted' -Stderr 'invalid password' -ExitCode 2
         $result = Get-PdfQpdfJsonText -QpdfExe $fake -PdfPath $script:samplePdf

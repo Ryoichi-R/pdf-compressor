@@ -198,6 +198,7 @@ Ghostscript `pdfimage24` によりページ全体を各戦略の `raster_dpi` �
 - `-AllowSignedPdf` は明示的な再同意であり、署名を保持する機能ではない
 - ページ全体ラスタ戦略は `-AllowFullPageRaster` がない限り実行しない。テキスト検索、リンク、フォーム、しおり、タグ等が失われる可能性がある
 - `safety-policy.json` の `features.<name>.safe|warn|off` を実行判定と検証後の機能損失判定の正本にする。添付・しおり・リンク・PDF/A/X は Safe で保持必須、フォーム・JavaScript・タグ・レイヤー等は警告対象とする
+- Safe は名前付き添付の識別子・ファイル名と展開後の内容を照合する。関連ファイルや注釈だけから参照される添付など、すべての添付を照合できない場合は圧縮候補を棄却する。
 - PDF/A/X を Ghostscript 再生成する候補は警告を記録し、前後の規格状態を必ず比較する。検証で失われた保持必須機能は Safe では採用しない
 - `-SafetyMode Warn` / `Off` は検出不能や安全機能の扱いを緩和するため、ログの verification status と理由を確認する
 - qpdf check、ページ数、MediaBox/CropBox、Rotate、検出した安全機能の比較に合格した候補だけを正式出力する。検証 reject の候補は出力せず、CLI/GUIへ具体的な検証理由を表示する
@@ -228,8 +229,8 @@ pwsh _internal\compress.ps1 -InputManifest 'C:\path\input.manifest.json' -Accept
 ```
 [OK] sample.pdf  2.1 MB -> 1.2 MB  (-43%)  strategy=gs-downsample-150
 [SKIP] already-small.pdf  320.0 KB -> 320.0 KB  no-effect
-[FAIL] encrypted.pdf  tool=pdfimages fail_reason=encrypted
-[SUMMARY] total=3 ok=1 skip=1 fail=1 skip_ratio=33%
+[SKIP] encrypted.pdf  20.0 KB -> 0 B  safety-skip
+[SUMMARY] total=3 ok=1 skip=2 fail=0 skip_ratio=67%
 ```
 
 サイズは `InvariantCulture`、桁区切りなし、1024 進。
@@ -243,7 +244,7 @@ GUI の圧縮率サマリは、処理に成功したファイルの `original` /
 | 1    | 内部エラー（1 件以上 fail）                                                                           |
 | 2    | 依存ツール未検出                                                                                      |
 | 3    | 入力パス不正                                                                                          |
-| 4    | 1 件以上が `[SKIP] exists`（出力既存・`--Force` なし）。`failN==0` 前提で発火、`okN` の有無は問わない |
+| 4    | 1 件以上が `[SKIP] exists`（出力既存・`-Force` なし）。`failN==0` 前提で発火、`okN` の有無は問わない |
 | 5    | workspace policy 違反                                                                                 |
 | 6    | safety policy の SKIP、target 未達、またはその他の operator action required                           |
 

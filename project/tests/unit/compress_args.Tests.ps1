@@ -58,7 +58,7 @@ Describe 'compress.ps1 StatusJson emission' {
 Describe 'compress.ps1 StrategyOverride' {
     It 'overrides strategy_id when StrategyOverride is non-auto' {
         $script:code | Should -Match 'if \(\$StrategyOverride -and \$StrategyOverride -ne ''auto''\)'
-        $script:code | Should -Match 'strategy_id\s*=\s*\$StrategyOverride'
+        $script:code | Should -Match '\$candidateIds\s*=\s*@\(\$StrategyOverride\)'
     }
 }
 

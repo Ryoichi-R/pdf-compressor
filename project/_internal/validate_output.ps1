@@ -50,6 +50,53 @@ function Get-ValidationFeaturePolicyAction {
     Get-SafetyPolicyAction -Policy $Policy -FeatureName $Name -SafetyMode $SafetyMode
 }
 
+function Get-AttachmentStreamDigest {
+    param([string]$QpdfExe,[string]$PdfPath,[string]$ObjectId)
+    $process = [Diagnostics.Process]::new()
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $process.StartInfo.FileName = $QpdfExe
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        foreach ($arg in @("--show-object=$ObjectId",'--filtered-stream-data','--',$PdfPath)) {
+            $process.StartInfo.ArgumentList.Add($arg)
+        }
+        [void]$process.Start()
+        $stderr = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $digest = $hash.ComputeHash($process.StandardOutput.BaseStream)
+        $process.WaitForExit()
+        [void]$stderr.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) { throw 'Unable to read attachment stream.' }
+        return [BitConverter]::ToString($digest)
+    } finally {
+        $hash.Dispose()
+        $process.Dispose()
+    }
+}
+
+function Test-AttachmentPreservation {
+    param([string]$QpdfExe,[string]$InputPdf,[string]$CandidatePdf,[object]$BeforeFeatures,[object]$AfterFeatures)
+    $before = Get-SafetyProperty $BeforeFeatures 'attachment_streams'
+    $after = Get-SafetyProperty $AfterFeatures 'attachment_streams'
+    if (!$before -or !$after -or !$before.Count -or !$after.Count) { return 'attachment-verification-unavailable' }
+    if ($before.Count -ne $after.Count) { return 'feature-loss:attachments' }
+    $inputHashes = @{}
+    $outputHashes = @{}
+    try {
+        foreach ($key in $before.Keys) {
+            if (!$after.ContainsKey($key)) { return 'feature-loss:attachments' }
+            $inputId = $before[$key]
+            $outputId = $after[$key]
+            if (!$inputHashes.ContainsKey($inputId)) { $inputHashes[$inputId] = Get-AttachmentStreamDigest $QpdfExe $InputPdf $inputId }
+            if (!$outputHashes.ContainsKey($outputId)) { $outputHashes[$outputId] = Get-AttachmentStreamDigest $QpdfExe $CandidatePdf $outputId }
+            if ($inputHashes[$inputId] -ne $outputHashes[$outputId]) { return 'feature-loss:attachments' }
+        }
+    } catch { return 'attachment-verification-unavailable' }
+    return $null
+}
+
 function Validate-CompressedPdf {
     [CmdletBinding()]
     param(
@@ -113,6 +160,14 @@ function Validate-CompressedPdf {
                     $reasons += "feature-$($state):$name"
                     if ($SafetyMode -eq 'Safe') { $status = 'rejected' }
                 }
+            }
+        }
+        if ($name -eq 'attachments' -and $before -eq 'present' -and $after -eq 'present' -and $directive -eq 'preserve') {
+            $problem = Test-AttachmentPreservation $QpdfExe $InputPdf $CandidatePdf $BeforeFeatures $AfterFeatures
+            if ($problem) {
+                $reasons += $problem
+                if ($problem -eq 'feature-loss:attachments') { $losses += $name }
+                $status = 'rejected'
             }
         }
         if ($before -eq 'present' -and $after -eq 'absent' -and $name -notin $policy.required_detection_features) {

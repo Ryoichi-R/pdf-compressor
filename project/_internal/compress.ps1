@@ -191,7 +191,26 @@ function Invoke-CompressOne {
     catch {
         $result.fail_reason = 'analyze-exception'; $result.tool = 'analyze'; $result.warnings = @($_.Exception.Message); $result.analysis = New-FailedPdfAnalysis $result; return [pscustomobject]$result
     }
-    if ($metrics.error) { $result.fail_reason = $metrics.error; $result.tool = $metrics.tool; $result.analysis = New-FailedPdfAnalysis $result; return [pscustomobject]$result }
+    if ($metrics.error) {
+        $result.tool = $metrics.tool
+        $result.fail_reason = $metrics.error
+        $result.analysis = New-FailedPdfAnalysis $result
+        if ($metrics.error -eq 'encrypted' -and $safetyEffective -in @('Safe','Warn')) {
+            $result.status = 'skip'
+            $result.fail_reason = 'safety-skip'
+            $result.stop_reason = 'safety-skip'
+            $result.policy_reason = 'encrypted'
+            $result.verification_status = 'rejected'
+            $result.verification_reasons = @('encrypted')
+            $result.features = @{ encrypted = New-PdfFeatureState -State 'present' -Evidence 'password required' -Detector $metrics.tool }
+            $result.analysis.status = 'skip'
+            $result.analysis.safety_action = 'skip'
+            $result.analysis.verification_status = $result.verification_status
+            $result.analysis.verification_reasons = $result.verification_reasons
+            $result.analysis.features = $result.features
+        }
+        return [pscustomobject]$result
+    }
 
     $qpdfPath = [string](Get-ResultProperty $Tools 'qpdf')
     $pdfinfoPath = [string](Get-ResultProperty $Tools 'pdfinfo')
@@ -205,15 +224,28 @@ function Invoke-CompressOne {
     }
 
     $cap = if ($Capabilities) { $Capabilities } else { Get-ResultProperty $Tools 'capabilities' }
-    $selection = $null
     if ($StrategyOverride -and $StrategyOverride -ne 'auto') {
-        $selection = [pscustomobject]@{ strategy_id = $StrategyOverride; reason = 'explicit-strategy-override'; fallback = $null }
-    } else {
+        $candidateIds = @($StrategyOverride)
+        $result.selection_reason = 'explicit-strategy-override'
+    } elseif ($modeEffective -eq 'auto' -and !$targetEffective) {
         $selection = Select-CompressionStrategy -Metrics $metrics -Strategies $Strategies
+        $candidateIds = @($selection.strategy_id)
+        if ($selection.fallback) { $candidateIds += [string]$selection.fallback }
+        $result.selection_reason = $selection.reason
+    } else {
+        $planMode = if ($modeEffective -eq 'auto') { 'minimum-size' } else { $modeEffective }
+        $plan = @(Get-StrategyCandidates -Mode $planMode -Metrics $metrics -Strategies $Strategies -Capabilities $cap -AllowFullPageRaster:$allowRaster)
+        $candidateIds = @($plan | ForEach-Object { $_.strategy_id })
+        $result.selection_reason = 'mode-policy'
     }
-    $result.selection_reason = if ($selection.reason) { [string]$selection.reason } else { 'mode-policy' }
+    # The execution loop skips unavailable tools before checking safety.
+    if ($ItemPreflightOnly -and $cap) {
+        $candidateIds = @($candidateIds | Where-Object { (Test-StrategyCapability -Capabilities $cap -StrategyId $_).available })
+    }
+    if ($candidateIds.Count -eq 0) { $result.fail_reason = 'tool-unavailable'; $result.stop_reason = 'tool-unavailable'; return [pscustomobject]$result }
+
     if ($ItemPreflightOnly) {
-        $result.strategy_id = if ($selection.strategy_id) { [string]$selection.strategy_id } else { $null }
+        $result.strategy_id = [string]$candidateIds[0]
         $decision = $null
         if ($preflightFeatures -and $result.strategy_id) {
             $decision = Get-SafetyDecision -Features $preflightFeatures -SafetyMode $safetyEffective -StrategyId ([string]$result.strategy_id) -AllowSignedPdf:$allowSigned -AllowFullPageRaster:$allowRaster -AllowReducedVerification:$ItemAllowReducedVerification
@@ -245,22 +277,6 @@ function Invoke-CompressOne {
         }
         return [pscustomobject]$result
     }
-    $candidateIds = @()
-    if ($StrategyOverride -and $StrategyOverride -ne 'auto') { $candidateIds = @($StrategyOverride) }
-    elseif ($modeEffective -eq 'auto' -and $targetEffective) {
-        # A target request needs a bounded quality-to-size ladder. The ladder
-        # is defined by modes.json (minimum-size), not by a second hardcoded
-        # list in the orchestrator.
-        $targetPlan = Get-StrategyCandidates -Mode 'minimum-size' -Metrics $metrics -Strategies $Strategies -Capabilities $cap -AllowFullPageRaster:$allowRaster
-        $candidateIds = @($targetPlan | ForEach-Object { [string]$_.strategy_id })
-    }
-    elseif ($modeEffective -eq 'auto') { $candidateIds = @($selection.strategy_id); if ($selection.fallback) { $candidateIds += [string]$selection.fallback } }
-    else {
-        $plan = Get-ModeStrategyPlan -Mode $modeEffective -Metrics $metrics -Strategies $Strategies -Capabilities $cap -AllowFullPageRaster:$allowRaster
-        $candidateIds = @($plan | ForEach-Object { $_.strategy_id })
-    }
-    if ($candidateIds.Count -eq 0) { $result.fail_reason = 'tool-unavailable'; $result.stop_reason = 'tool-unavailable'; return [pscustomobject]$result }
-
     $outputPath = if ($OutputContext) {
         $seen = $OutputContext.seen_map
         $resolved = Resolve-OutputPath -Pdf $Pdf -Context $OutputContext -SeenMap ([ref]$seen)
@@ -648,7 +664,7 @@ try {
     }
     $total=$okN+$skipN+$failN; $skipPct=if($total -gt 0){[int][math]::Round($skipN*100.0/$total)}else{0}
     Write-Host ("[SUMMARY] total={0} ok={1} skip={2} fail={3} skip_ratio={4}%" -f $total,$okN,$skipN,$failN,$skipPct)
-    if ($existsN -gt 0 -and -not $Force) { Write-Host ("[INFO] {0} file(s) skipped because output already exists. Re-run with --Force to overwrite." -f $existsN) -ForegroundColor Yellow }
+    if ($existsN -gt 0 -and -not $Force) { Write-Host ("[INFO] {0} file(s) skipped because output already exists. Re-run with -Force to overwrite." -f $existsN) -ForegroundColor Yellow }
     $stopReasonPayload = @($stopReasons.GetEnumerator() | Sort-Object Name | ForEach-Object { [ordered]@{ reason = [string]$_.Name; count = [int]$_.Value } })
     if ($StatusJson) { Write-StatusJsonLine -Payload ([ordered]@{ event='summary'; total=$total; ok=$okN; skip=$skipN; fail=$failN; exists=$existsN; action_required=$actionN; stop_reasons=$stopReasonPayload; skip_ratio=$skipPct }) }
     # Exit priority: failN>0 -> 1, then existsN>0 && !Force -> 4, then action -> 6, then 0.

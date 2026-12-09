@@ -81,25 +81,45 @@ function Read-ValidatedOutputTransactionJournal {
     }
 }
 
+# Recovery and promotion must never inspect each other's in-flight journal.
+function Invoke-WithOutputMutex {
+    param([string]$OutputPath,[scriptblock]$Action)
+    $identity = [IO.Path]::GetFullPath($OutputPath).ToUpperInvariant()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))) } finally { $sha.Dispose() }
+    $mutex = [Threading.Mutex]::new($false, "Global\pdfcomp-output-$hash")
+    $owned = $false
+    try {
+        try { $owned = $mutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $owned = $true }
+        if (!$owned) { throw 'Output is busy in another compression process.' }
+        & $Action
+    } finally {
+        if ($owned) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
 function Restore-PendingOutputTransaction {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$OutputPath)
-    $journal = Read-ValidatedOutputTransactionJournal -OutputPath $OutputPath
-    if ($null -eq $journal) { return [pscustomobject]@{ status = 'none' } }
-    $journalPath = $journal.journalPath
-    $OutputPath = $journal.outputPath
-    $backupExists = Test-Path -LiteralPath $journal.backupPath -PathType Leaf
-    $outputExists = Test-Path -LiteralPath $OutputPath -PathType Leaf
-    if ($backupExists -and -not $outputExists) {
-        Move-Item -LiteralPath $journal.backupPath -Destination $OutputPath
-        Remove-Item -LiteralPath $journalPath -Force
-        return [pscustomobject]@{ status = 'restored'; output = $OutputPath }
+    Invoke-WithOutputMutex $OutputPath {
+        $journal = Read-ValidatedOutputTransactionJournal -OutputPath $OutputPath
+        if ($null -eq $journal) { return [pscustomobject]@{ status = 'none' } }
+        $journalPath = $journal.journalPath
+        $OutputPath = $journal.outputPath
+        $backupExists = Test-Path -LiteralPath $journal.backupPath -PathType Leaf
+        $outputExists = Test-Path -LiteralPath $OutputPath -PathType Leaf
+        if ($backupExists -and -not $outputExists) {
+            Move-Item -LiteralPath $journal.backupPath -Destination $OutputPath
+            Remove-Item -LiteralPath $journalPath -Force
+            return [pscustomobject]@{ status = 'restored'; output = $OutputPath }
+        }
+        if (-not $backupExists -and $outputExists -and $journal.state -eq 'committed') {
+            Remove-Item -LiteralPath $journalPath -Force
+            return [pscustomobject]@{ status = 'completed'; output = $OutputPath }
+        }
+        throw "recovery-needed: inspect output, backup, and journal before retrying: $journalPath"
     }
-    if (-not $backupExists -and $outputExists -and $journal.state -eq 'committed') {
-        Remove-Item -LiteralPath $journalPath -Force
-        return [pscustomobject]@{ status = 'completed'; output = $OutputPath }
-    }
-    throw "recovery-needed: inspect output, backup, and journal before retrying: $journalPath"
 }
 
 function Invoke-OutputTransaction {
@@ -109,30 +129,39 @@ function Invoke-OutputTransaction {
         [Parameter(Mandatory)][string]$OutputPath,
         [switch]$ReplaceExisting
     )
-    $CandidatePath = [IO.Path]::GetFullPath($CandidatePath)
-    $OutputPath = [IO.Path]::GetFullPath($OutputPath)
-    if (-not (Test-Path -LiteralPath $CandidatePath -PathType Leaf)) { throw "Candidate does not exist: $CandidatePath" }
-    $paths = Get-OutputTransactionPaths -OutputPath $OutputPath
-    if (Test-Path -LiteralPath $paths.journal) { throw "recovery-needed: transaction journal already exists: $($paths.journal)" }
-    $record = [ordered]@{ schemaVersion = 1; transactionId = [Guid]::NewGuid().ToString('N'); outputPath = $OutputPath; backupPath = $paths.backup; state = 'prepared'; updatedAt = [DateTimeOffset]::Now.ToString('o') }
-    Write-OutputTransactionJournal -JournalPath $paths.journal -Record $record
-    try {
-        if (Test-Path -LiteralPath $OutputPath) {
-            if (-not $ReplaceExisting) { throw "Output already exists: $OutputPath" }
-            Move-Item -LiteralPath $OutputPath -Destination $paths.backup
-            $record.state = 'backup-created'; $record.updatedAt = [DateTimeOffset]::Now.ToString('o')
-            Write-OutputTransactionJournal -JournalPath $paths.journal -Record $record
-        }
-        Move-Item -LiteralPath $CandidatePath -Destination $OutputPath
-        $record.state = 'committed'; $record.updatedAt = [DateTimeOffset]::Now.ToString('o')
+    Invoke-WithOutputMutex $OutputPath {
+        $CandidatePath = [IO.Path]::GetFullPath($CandidatePath)
+        $OutputPath = [IO.Path]::GetFullPath($OutputPath)
+        if (-not (Test-Path -LiteralPath $CandidatePath -PathType Leaf)) { throw "Candidate does not exist: $CandidatePath" }
+        $paths = Get-OutputTransactionPaths -OutputPath $OutputPath
+        if (Test-Path -LiteralPath $paths.journal) { throw "recovery-needed: transaction journal already exists: $($paths.journal)" }
+        $record = [ordered]@{ schemaVersion = 1; transactionId = [Guid]::NewGuid().ToString('N'); outputPath = $OutputPath; backupPath = $paths.backup; state = 'prepared'; updatedAt = [DateTimeOffset]::Now.ToString('o') }
         Write-OutputTransactionJournal -JournalPath $paths.journal -Record $record
-        if (Test-Path -LiteralPath $paths.backup) { Remove-Item -LiteralPath $paths.backup -Force }
-        Remove-Item -LiteralPath $paths.journal -Force
-    } catch {
-        if (-not (Test-Path -LiteralPath $OutputPath) -and (Test-Path -LiteralPath $paths.backup)) {
-            Move-Item -LiteralPath $paths.backup -Destination $OutputPath
-            Remove-Item -LiteralPath $paths.journal -Force -ErrorAction SilentlyContinue
+        $originalMoved = $false
+        $promotionStarted = $false
+        try {
+            if (Test-Path -LiteralPath $OutputPath) {
+                if (-not $ReplaceExisting) { throw "Output already exists: $OutputPath" }
+                Move-Item -LiteralPath $OutputPath -Destination $paths.backup
+                $originalMoved = $true
+                $record.state = 'backup-created'; $record.updatedAt = [DateTimeOffset]::Now.ToString('o')
+                Write-OutputTransactionJournal -JournalPath $paths.journal -Record $record
+            }
+            $promotionStarted = $true
+            Move-Item -LiteralPath $CandidatePath -Destination $OutputPath
+            $record.state = 'committed'; $record.updatedAt = [DateTimeOffset]::Now.ToString('o')
+            Write-OutputTransactionJournal -JournalPath $paths.journal -Record $record
+            if (Test-Path -LiteralPath $paths.backup) { Remove-Item -LiteralPath $paths.backup -Force }
+            Remove-Item -LiteralPath $paths.journal -Force
+        } catch {
+            if (!$originalMoved -and !(Test-Path -LiteralPath $paths.backup) -and
+                (!$promotionStarted -or !(Test-Path -LiteralPath $OutputPath))) {
+                Remove-Item -LiteralPath $paths.journal -Force
+            } elseif (-not (Test-Path -LiteralPath $OutputPath) -and (Test-Path -LiteralPath $paths.backup)) {
+                Move-Item -LiteralPath $paths.backup -Destination $OutputPath
+                Remove-Item -LiteralPath $paths.journal -Force -ErrorAction SilentlyContinue
+            }
+            throw
         }
-        throw
     }
 }

@@ -16,7 +16,7 @@ $script:AllowedQueueTransitions = @{
     analyzing = @('ready','skip','fail','cancelled')
     ready = @('running','analyzing','cancelled')
     running = @('ok','skip','fail','cancelled')
-    ok = @(); skip = @(); fail = @('analyzing'); cancelled = @('ready','analyzing')
+    ok = @(); skip = @('analyzing'); fail = @('analyzing'); cancelled = @('ready','analyzing')
 }
 
 function New-GuiQueueState {

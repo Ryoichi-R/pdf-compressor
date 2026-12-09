@@ -121,6 +121,34 @@ Describe 'Invoke-CompressOne measured core paths' {
         $reported.tool | Should -Be 'pdfinfo'
     }
 
+    It 'counts a password-protected PDF as a Safe skip in preflight and compression' {
+        Mock Get-PdfMetrics { [pscustomobject]@{error='encrypted';tool='pdfinfo'} }
+        foreach ($preflight in @($true,$false)) {
+            $result = Invoke-CompressOne -Pdf $script:pdf -Tools $script:tools -Strategies $script:strategies -ItemSafetyMode Safe -ItemPreflightOnly:$preflight
+            $result.status | Should -Be 'skip'
+            $result.stop_reason | Should -Be 'safety-skip'
+            $result.policy_reason | Should -Be 'encrypted'
+            $result.analysis.safety_action | Should -Be 'skip'
+            $result.analysis.policy_reason | Should -Be 'encrypted'
+        }
+        Should -Invoke Invoke-Qpdf -Times 0
+    }
+
+    It 'uses the high-quality mode candidate in preflight for a scan' {
+        Mock Select-CompressionStrategy { [pscustomobject]@{strategy_id='gs-downsample-150';reason='high-dpi';fallback=$null} }
+        $result = Invoke-CompressOne -Pdf $script:pdf -Tools $script:tools -Strategies $script:strategies -ItemMode high-quality -ItemPreflightOnly
+        $result.analysis.strategy_id | Should -Be 'qpdf-lossless'
+        Should -Invoke Get-StrategyCandidates -ParameterFilter { $Mode -eq 'high-quality' }
+    }
+
+    It 'evaluates the first installed fallback during auto preflight' {
+        $script:StrategyOverride = 'auto'
+        Mock Select-CompressionStrategy { [pscustomobject]@{ strategy_id='gs-downsample-150'; reason='image-dpi'; fallback='qpdf-lossless' } }
+        Mock Test-StrategyCapability { param($Capabilities,$StrategyId) [pscustomobject]@{ available=($StrategyId -eq 'qpdf-lossless') } }
+        $result = Invoke-CompressOne -Pdf $script:pdf -Tools $script:tools -Strategies $script:strategies -Capabilities @{ test=$true } -ItemPreflightOnly
+        $result.analysis.strategy_id | Should -Be 'qpdf-lossless'
+    }
+
     It 'returns a structured preflight result with a safety decision' {
         $qpdf = Join-Path $TestDrive 'qpdf.exe'; Set-Content -LiteralPath $qpdf -Value x
         $pdfinfo = Join-Path $TestDrive 'pdfinfo.exe'; Set-Content -LiteralPath $pdfinfo -Value x

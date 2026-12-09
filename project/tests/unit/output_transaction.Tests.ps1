@@ -14,6 +14,20 @@ Describe 'durable output transaction' {
         @(Get-ChildItem -LiteralPath $TestDrive -Filter 'result.pdf.bak.*').Count | Should -Be 0
     }
 
+    It 'can retry a locked output after the viewer closes it' -Skip:(!$IsWindows) {
+        $output = Join-Path $TestDrive 'locked.pdf'
+        $candidate = Join-Path $TestDrive 'new.pdf'
+        [IO.File]::WriteAllText($output,'old')
+        [IO.File]::WriteAllText($candidate,'new')
+        $viewer = [IO.File]::Open($output,'Open','Read','Read')
+        try { { Invoke-OutputTransaction $candidate $output -ReplaceExisting } | Should -Throw }
+        finally { $viewer.Dispose() }
+        [IO.File]::ReadAllText($output) | Should -Be 'old'
+        (Restore-PendingOutputTransaction $output).status | Should -Be 'none'
+        Invoke-OutputTransaction $candidate $output -ReplaceExisting
+        [IO.File]::ReadAllText($output) | Should -Be 'new'
+    }
+
     It 'restores a backup when a crash left no formal output' {
         $output = Join-Path $TestDrive 'recover.pdf'
         $backup = $output + '.bak.' + ('a' * 32)

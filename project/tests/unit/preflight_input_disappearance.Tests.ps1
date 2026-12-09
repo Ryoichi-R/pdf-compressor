@@ -42,7 +42,10 @@ Describe 'preflight diagnosis survives an input that disappears (F04)' {
         Mock Get-ResolvedTools {
             [pscustomobject]@{
                 qpdf = 'missing-qpdf'; pdfinfo = 'missing-pdfinfo'; pdfimages = 'missing-pdfimages'; pdfsig = 'missing-pdfsig'; pdfdetach = 'missing-pdfdetach'; ghostscript = 'missing-ghostscript'
-                capabilities = [pscustomobject]@{ missing_required = @(); safe_ready = $true }
+                capabilities = [pscustomobject]@{
+                    missing_required = @(); safe_ready = $true
+                    entries = @{ qpdf = [pscustomobject]@{ found = $true; path = 'missing-qpdf' } }
+                }
             }
         }
         Mock Get-Strategies { [pscustomobject]@{ allowed_dpi = @(120,150,180); strategies = @() } }

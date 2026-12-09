@@ -173,13 +173,13 @@ CLIは`-CancelFile`をowned work root配下に限定し、item間・candidate開
 | 1 | 1 件以上 fail、または DPI 検証・JSON 不正等の内部エラー | ログ確認 |
 | 2 | 依存ツール未検出 | `install.bat` |
 | 3 | 入力契約不備（PDF 以外・非対応パスなど） | パス確認 |
-| 4 | 1 件以上が `[SKIP] exists`（出力既存・`--Force` なし）。`failN==0` 前提で発火、`okN` の有無は問わない | `-Force` 付加 |
+| 4 | 1 件以上が `[SKIP] exists`（出力既存・`-Force` なし）。`failN==0` 前提で発火、`okN` の有無は問わない | `-Force` 付加 |
 | 5 | path-guard 違反（境界外書込／UNC／長パス） | バグ／設定ミス（防御コード） |
 | 6 | safety SKIP、target未達など operator action required | per-fileの`stop_reason`を確認 |
 
 優先順位は `failN>0 → 1` > `existsN>0 && !Force → 4` > `action_required → 6` > `0`。
 `[SKIP] no-effect` は per-file status であり exit code には影響しない（exit 0）。
-`[SKIP] exists` は `--Force` 未指定時に exit 4 を発火させる（自動化スクリプトが `--Force` 忘れを検出できるよう、`okN` 混在ケースでも exit 4 とする）。
+`[SKIP] exists` は `-Force` 未指定時に exit 4 を発火させる（自動化スクリプトが `-Force` 忘れを検出できるよう、`okN` 混在ケースでも exit 4 とする）。
 
 ## `_work\` ディレクトリ規約
 
@@ -194,8 +194,8 @@ CLIは`-CancelFile`をowned work root配下に限定し、item間・candidate開
 | Ghostscript/qpdf 異常終了 | `_work\` 削除、`output\` には半端な `.compressed.pdf` を残さない（一時名 `out.pdf` で書き、成功時のみ rename） |
 | `[SKIP] no-effect` | 試行した一時出力と `_work\` を削除、元 PDF はそのまま |
 | プロセス強制終了 | 次回起動時 TTL 24h で `_work\` 配下を掃除 |
-| `--Force` 上書き失敗 | `output-transaction.ps1`がwrite-through journalを先行作成し、backup→candidate promotion→commitを記録する。同一process失敗は巻き戻す |
-| `--Force` 中のprocess crash | 次回同一output解決時、正規化済み同一directory・規定名・非reparseのbackupだけを対象に、output不在・backup存在の場合だけ自動復元する。その他の状態や改ざんjournalは`recovery-needed`で停止し、自動削除しない |
+| `-Force` 上書き失敗 | `output-transaction.ps1`がwrite-through journalを先行作成し、backup→candidate promotion→commitを記録する。同一process失敗は巻き戻す |
+| `-Force` 中のprocess crash | 次回同一output解決時、正規化済み同一directory・規定名・非reparseのbackupだけを対象に、output不在・backup存在の場合だけ自動復元する。その他の状態や改ざんjournalは`recovery-needed`で停止し、自動削除しない |
 
 ## 引数受け渡しとインジェクション対策
 

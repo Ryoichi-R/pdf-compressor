@@ -150,7 +150,7 @@ function Get-PdfMetrics {
     if ($info.rc -ne 0) {
         $outStr = ($info.output | Out-String).ToLowerInvariant()
         $reason = 'unknown'
-        if ($outStr -match 'encrypted|password') { $reason = 'encrypted' }
+        if ($outStr -match 'incorrect password|invalid password|password (?:is )?required|requires a password') { $reason = 'encrypted' }
         elseif ($outStr -match 'damaged|invalid|syntax') { $reason = 'corrupted' }
         elseif ($outStr -match 'permission') { $reason = 'permission-denied' }
         return [pscustomobject]@{
@@ -172,7 +172,7 @@ function Get-PdfMetrics {
     if ($imgs.rc -ne 0) {
         $outStr = ($imgs.output | Out-String).ToLowerInvariant()
         $reason = 'unknown'
-        if ($outStr -match 'encrypted|password') { $reason = 'encrypted' }
+        if ($outStr -match 'incorrect password|invalid password|password (?:is )?required|requires a password') { $reason = 'encrypted' }
         elseif ($outStr -match 'damaged|invalid|syntax') { $reason = 'corrupted' }
         elseif ($outStr -match 'permission') { $reason = 'permission-denied' }
         return [pscustomobject]@{

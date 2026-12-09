@@ -27,6 +27,7 @@ function Get-PdfQpdfJsonText {
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
         $psi.RedirectStandardError = $true
         [void]$psi.ArgumentList.Add('--json')
         [void]$psi.ArgumentList.Add('--')
@@ -60,9 +61,8 @@ function Get-PdfQpdfJsonText {
         $stderr = $stderrTask.GetAwaiter().GetResult()
         $rc = $process.ExitCode
         $text = $builder.ToString()
-        if ($rc -ne 0) {
-            $lower = ($text + "`n" + $stderr).ToLowerInvariant()
-            if ($lower -match 'encrypt|password') { return [pscustomobject]@{ state = 'encrypted'; text = $text; reason = 'encrypted-input' } }
+        if ($rc -notin @(0,3)) {
+            if ($stderr -match '(?i)invalid password|password required|requires a password') { return [pscustomobject]@{ state = 'encrypted'; text = $text; reason = 'encrypted-input' } }
             return [pscustomobject]@{ state = 'indeterminate'; text = $text; reason = 'qpdf-json-failed' }
         }
         return [pscustomobject]@{ state = 'available'; text = $text; reason = 'qpdf-json-ok' }
@@ -192,6 +192,39 @@ function Get-PdfXmpMetadata {
     }
 }
 
+function Get-PdfAttachmentStreams {
+    param([object]$Json)
+    # Object numbers are local to a PDF. Match on attachment key, file-spec
+    # variant and file name, then compare the decoded bytes of each stream.
+    $streams = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    try {
+        $objects = $Json.qpdf[1]
+        $indexedSpecs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($entry in $Json.attachments.PSObject.Properties) {
+            [void]$indexedSpecs.Add([string]$entry.Value.filespec)
+            $fileSpec = $objects.PSObject.Properties['obj:' + $entry.Value.filespec].Value.value
+            $embedded = $fileSpec.'/EF'
+            if ($embedded -is [string]) { $embedded = $objects.PSObject.Properties['obj:' + $embedded].Value.value }
+            if (!$embedded -or !@($embedded.PSObject.Properties).Count) { return $null }
+            foreach ($variant in $embedded.PSObject.Properties) {
+                $reference = [string]$variant.Value
+                if ($reference -notmatch '^(\d+) (\d+) R$') { return $null }
+                $objectId = $Matches[1] + ',' + $Matches[2]
+                if (!$objects.PSObject.Properties['obj:' + $reference].Value.PSObject.Properties['stream']) { return $null }
+                $filename = $fileSpec.PSObject.Properties[$variant.Name]
+                $name = if ($filename) { [string]$filename.Value } else { $null }
+                $key = ConvertTo-Json -InputObject @($entry.Name,$variant.Name,$name) -Compress
+                $streams.Add($key,$objectId)
+            }
+        }
+        # Associated files and file-attachment annotations can have file specs
+        # outside the EmbeddedFiles name tree. An incomplete inventory is unsafe.
+        $allEmbedded = @(Get-PdfJsonPropertyStates -Object $objects -Names @('/EF'))
+        if ($indexedSpecs.Count -ne $allEmbedded.Count) { return $null }
+    } catch { return $null }
+    if ($streams.Count) { return ,$streams }
+}
+
 function Get-PdfFeatures {
     [CmdletBinding()]
     param(
@@ -302,5 +335,9 @@ function Get-PdfFeatures {
             elseif (($sigOut -join "`n") -match '(?i)signature') { $features.digital_signature.evidence += '; pdfsig supplementary detector' }
         } catch { $warnings += 'pdfsig-failed' }
     }
-    return [pscustomobject]@{ detector = 'qpdf-json'; detector_version = $version; features = $features; warnings = @($warnings) }
+    if ($features.attachments.state -eq 'absent' -and $text -cmatch '"/EF"\s*:') {
+        $features.attachments = New-PdfFeatureState -State 'present' -Evidence 'embedded file specification' -Version $version
+    }
+    $attachmentStreams = if ($features.attachments.state -eq 'present') { Get-PdfAttachmentStreams -Json $parsedJson }
+    return [pscustomobject]@{ detector = 'qpdf-json'; detector_version = $version; features = $features; warnings = @($warnings); attachment_streams = $attachmentStreams }
 }

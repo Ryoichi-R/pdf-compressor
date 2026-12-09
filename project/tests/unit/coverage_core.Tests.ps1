@@ -195,6 +195,14 @@ Describe 'core coverage: capabilities and target policy' {
         Get-ToolVersionSafe -Path (Join-Path $TestDrive 'missing-version.exe') | Should -Be 'unknown'
     }
 
+    It 'uses the Poppler version switch and excludes error output' {
+        $tool = Join-Path $TestDrive 'pdfinfo.ps1'
+        Set-Content -LiteralPath $tool -Value 'if ($args[0] -eq "-v") { "pdfinfo version 25"; exit 0 }; "open failed"; exit 1'
+        Get-ToolVersionSafe $tool | Should -Be 'pdfinfo version 25'
+        Set-Content -LiteralPath $tool -Value '"open failed"; exit 1'
+        Get-ToolVersionSafe $tool | Should -Be 'unknown'
+    }
+
     It 'reads a valid cache and ignores a malformed cache' {
         $cache = Join-Path $TestDrive 'cache.json'; Set-Content -LiteralPath $cache -Value '{"qpdf":"C:\\cached\\qpdf.exe"}'
         Mock Find-ToolExecutable { param($Name,$ExtraCandidates) if ($ExtraCandidates.Count) { $ExtraCandidates[0] } else { $null } }

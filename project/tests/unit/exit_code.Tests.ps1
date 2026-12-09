@@ -25,7 +25,7 @@ Describe 'compress.ps1 exit code policy (P1-2)' {
 
     It 'emits the [INFO] hint when existsN > 0 and -Force is not set' {
         $script:code | Should -Match 'if \(\$existsN -gt 0 -and -not \$Force\)'
-        $script:code | Should -Match 'Re-run with --Force'
+        $script:code | Should -Match 'Re-run with -Force'
     }
 
     It 'final exit ladder: failN>0 -> 1, then existsN>0 && !Force -> 4, then trailing exit 0' {
@@ -72,9 +72,9 @@ Describe 'compress.bat RC dispatch (P1-2)' {
         $script:batPath = Join-Path $PSScriptRoot '..\..\scripts\launchers\compress-dev.bat'
         $script:bat = Get-Content -Raw -Encoding UTF8 -LiteralPath $script:batPath
     }
-    It 'handles RC 4 with an [INFO] hint about --Force' {
+    It 'handles RC 4 with an [INFO] hint about -Force' {
         $script:bat | Should -Match 'if "%RC%"=="4"'
-        $script:bat | Should -Match 'Re-run with --Force'
+        $script:bat | Should -Match 'Re-run with -Force'
     }
     It 'still handles RC 5 (path-guard) explicitly' {
         $script:bat | Should -Match 'if "%RC%"=="5"'

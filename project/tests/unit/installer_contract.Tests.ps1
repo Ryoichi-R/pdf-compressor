@@ -4,12 +4,11 @@ BeforeAll {
 }
 
 Describe 'one-click installer structure' {
-    It 'keeps exactly four user-facing root entries' {
-        # 独立した公開repositoryのrootとして、入口BAT・README・LICENSE・projectの
-        # 4つに固定する。
+    It 'keeps the documented source repository entries at the root' {
         $actual = @((Get-ChildItem -LiteralPath $packageRoot -Force).Name |
             Where-Object { -not $_.StartsWith('.') } | Sort-Object)
-        $expected = @('LICENSE', 'project', 'README.md', 'ここから開始 - PDF Compressorを導入・更新.bat') |
+        $expected = @('CODE_OF_CONDUCT.md', 'CONTRIBUTING.md', 'LICENSE', 'project', 'README.md',
+            'SECURITY.md', 'THIRD-PARTY-NOTICES.md', 'ここから開始 - PDF Compressorを導入・更新.bat') |
             Sort-Object
         $actual | Should -Be $expected
     }

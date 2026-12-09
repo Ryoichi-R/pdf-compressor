@@ -2,11 +2,8 @@
 # Licensed under the MIT License.
 # See LICENSE in the repository root for the full license text.
 
-[CmdletBinding(PositionalBinding = $false)]
-param(
-    [Parameter(ValueFromRemainingArguments)]
-    [string[]]$ForwardArguments
-)
+# Leave CLI switches in $args so the compression entry point binds them.
+param()
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -28,7 +25,7 @@ $pwsh = Join-Path $installRoot 'runtime\pwsh\pwsh.exe'
 $compress = Join-Path $installRoot '_internal\compress.ps1'
 if (-not (Test-Path -LiteralPath $pwsh -PathType Leaf) -or
     -not (Test-Path -LiteralPath $compress -PathType Leaf)) {
-    Write-Error 'Installed runtime is incomplete.'
+    [Console]::Error.WriteLine('Installed runtime is incomplete.')
     exit 2
 }
 
@@ -41,7 +38,7 @@ $ownsGate = $false
 try {
     $ownsGate = $gate.WaitOne(0)
     if (-not $ownsGate) {
-        Write-Error 'PDF Compressor is being updated. Try again after the update finishes.'
+        [Console]::Error.WriteLine('PDF Compressor is being updated. Try again after the update finishes.')
         exit 8
     }
     $leasePath = Join-Path $stateRoot ("lease-{0}-{1}.lock" -f $PID, [Guid]::NewGuid().ToString('N'))
@@ -56,7 +53,7 @@ try {
 
     $env:PDF_COMPRESSOR_INSTALL_ROOT = $installRoot
     $env:PDF_COMPRESSOR_PWSH = $pwsh
-    & $pwsh -NoProfile -ExecutionPolicy Bypass -File $compress @ForwardArguments
+    & $pwsh -NoProfile -ExecutionPolicy Bypass -File $compress @args
     exit $LASTEXITCODE
 } finally {
     if ($ownsGate) {

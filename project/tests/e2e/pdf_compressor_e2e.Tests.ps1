@@ -112,7 +112,12 @@ Describe 'Reliability batch regressions' {
         $outputs.Count | Should -Be 2
         $firstOutput = $outputs | Where-Object { $_.Directory.Name -eq 'a' }
         $firstHash = (Get-FileHash -LiteralPath $firstOutput.FullName).Hash
-        $second = & $pwsh -NoProfile -File $script:reliabilityCli -InputPath (Join-Path $inputRoot 'b\invoice.pdf') -OutputRoot $output -StrategyOverride qpdf-lossless -Force -StatusJson
+        $inputFile = Join-Path $inputRoot 'b\invoice.pdf'
+        $second = if ($IsWindows) {
+            & (Join-Path $project 'scripts\launchers\compress-dev.bat') $inputFile -OutputRoot $output -StrategyOverride qpdf-lossless -Force -StatusJson
+        } else {
+            & $pwsh -NoProfile -File $script:reliabilityCli -InputPath $inputFile -OutputRoot $output -StrategyOverride qpdf-lossless -Force -StatusJson
+        }
         $LASTEXITCODE | Should -Be 0
         ($second -join [Environment]::NewLine) | Should -Match '"status":"ok"'
         (Get-FileHash -LiteralPath $firstOutput.FullName).Hash | Should -Be $firstHash
